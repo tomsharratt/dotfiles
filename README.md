@@ -537,6 +537,21 @@ Past either bound it is handed to you: `pq ls` reads `error` or `quiet` while th
 Both knocks go through `herdr agent prompt`, which refuses a pane that is on a dialog, so neither can answer one.
 Neither holds up the queue: a regex over a terminal can be wrong, and a real account-wide failure - a login that will not refresh, the usage limit - shows itself at the next dispatch, which costs a worktree, and the cap bounds how many.
 
+#### A prompt that was typed but never sent
+
+`herdr agent prompt` pastes the text and then presses Enter, and it reports success once both are written, which does not prove the agent started a turn.
+One task's whole dispatch prompt sat in Claude's input box with the Enter lost, the agent idle and four stacked tasks waiting behind it, for two and a half hours until Tom noticed.
+Nothing could see it: the agent had never taken a turn, so no hook had written a record, and `pq ls` said `idle`, as it does for a healthy agent.
+
+A prompt Claude did take always runs `UserPromptSubmit`, which stamps the agent's record.
+So every prompt `pq` sends - the dispatch, knocks, nudges, review follow-ups, restacks, the watch - is stamped as it goes (`PQ_SENT_AT`), and a record stamped after it is the proof it was taken.
+Until one shows up, a pane Herdr calls idle or done, whose record is not a permission prompt, gets Enter pressed on it a minute after the prompt, through `herdr agent send-keys`, and again a minute after each press, three times at most.
+After that `pq ls` reads `unsent`, counted into "needs you", and the tick warns once.
+
+Only Enter is pressed, never the text sent again, since a second copy would land behind the first in the same box.
+Enter on an empty input box does nothing, so a wrong guess costs nothing; on a dialog it picks the default answer, so a pane that is blocked, working or unknown, or whose record is a permission prompt, is never pressed.
+While a prompt is outstanding the knocks and nudges above hold off, since they would only land behind the text already waiting.
+
 #### The usage limit
 
 The account's limit is a monthly spend budget, and hitting it is a hard stop: there is no reset an hour or two out worth waiting for.

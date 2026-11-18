@@ -160,6 +160,7 @@ eq "$(st "$D" PQ_DEV_PANE)" "w1:p2" "the dev pane is recorded too"
 eq "$(st "$D" PQ_URL)" "https://task.test" "and the url"
 [ -n "$(st "$D" PQ_STARTED)" ] && ok || bad "a successful start is recorded"
 [ -n "$(st "$D" PQ_LAUNCHED)" ] && ok || bad "a delivered prompt is recorded"
+[ -n "$(st "$D" PQ_SENT_AT)" ] && ok || bad "and stamped, for check_sent to see it taken"
 
 echo "== the agent is started and prompted through herdr's agent API ==" >&2
 eq "$(herdr_calls)" "agent start;agent prompt;" "exactly one start, then one prompt, and nothing typed into the pane"
@@ -443,7 +444,8 @@ eq "$(st "$DQ" PQ_STARTED)" "" "and records no start"
 echo "== an error on stdout with exit 0, as herdr before 0.9.3 answered, still reads ==" >&2
 mkdir -p "$STUBBIN/old"
 printf '#!/bin/sh\nprintf %s\nexit 0\n' "'{\"error\":{\"code\":\"agent_blocked\"}}'" > "$STUBBIN/old/herdr"; chmod +x "$STUBBIN/old/herdr"
-code=$(PATH="$STUBBIN/old:$PATH" agent_prompt w1:p1 hello); rc=$?
+AP=$(mk_task running 008 prompted tom/prompted); st_set "$AP" PQ_PANE w1:p1
+code=$(PATH="$STUBBIN/old:$PATH" agent_prompt "$AP" hello); rc=$?
 eq "$rc" "2" "agent_blocked on stdout is still a dialog"
 eq "$code" "agent_blocked" "with its code"
 
@@ -456,15 +458,20 @@ eq "$(agent_name 2fa-fix)" "t-2fa-fix" "a slug starting with a digit is prefixed
 longname=$(agent_name a-very-long-slug-that-runs-well-past-the-limit-herdr-sets)
 eq "${#longname}" "24" "a long slug is cut to 24"
 eq "$(agent_name fix 123)" "fix-123" "a suffix is appended"
-code=$(agent_prompt w1:p1 hello); rc=$?
+eq "$(st "$AP" PQ_SENT_AT)" "" "a refused prompt is not stamped as sent"
+st_set "$AP" PQ_ENTERS 2; st_set "$AP" PQ_ENTER_AT 1
+code=$(agent_prompt "$AP" hello); rc=$?
 eq "$rc" "0" "agent_prompt returns 0 on success"
 eq "$code" "" "and prints nothing"
+[ -n "$(st "$AP" PQ_SENT_AT)" ] && ok || bad "a sent prompt is stamped"
+eq "$(st "$AP" PQ_ENTERS)$(st "$AP" PQ_ENTER_AT)" "" "and starts its own count of Enters"
+grep "^agent	prompt	" "$HERDR_LOG" | tail -1 | cut -f3 | grep -qx 'w1:p1' && ok || bad "to the task's own pane"
 printf 'agent_blocked' > "$STUBBIN/.prompt-fail"
-code=$(agent_prompt w1:p1 hello); rc=$?
+code=$(agent_prompt "$AP" hello); rc=$?
 eq "$rc" "2" "agent_blocked is 2"
 eq "$code" "agent_blocked" "and the code is printed"
 printf 'agent_not_found' > "$STUBBIN/.prompt-fail"
-code=$(agent_prompt w1:p1 hello); rc=$?
+code=$(agent_prompt "$AP" hello); rc=$?
 eq "$rc" "1" "any other error is 1"
 reset_logs
 

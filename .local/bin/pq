@@ -2304,9 +2304,86 @@ If you are stuck, or the plan does not fit the code, commit what you have, push,
 whose title begins with STUCK: saying what blocked you. Never wait for input - there is nobody watching."
 }
 
+# ── a prompt that was typed but never sent ──────────────────────────────────
+# `herdr agent prompt` pastes the text and then presses Enter, and answers
+# success once both are written - which, in herdr's own words, does not prove
+# the agent started a turn. otp-12e-purchase-tax-quote is what that looks like:
+# dispatched at 15:19, its whole prompt sat in Claude's input box with the Enter
+# lost, the agent idle and the four tasks stacked on it waiting, until Tom
+# noticed it two and a half hours later. Nothing in pq could see it. Its agent
+# had never taken a turn, so no hook had written agent.json, and check_quiet
+# reads no record as no signal; `pq ls` said `idle`, as it does for a healthy
+# agent.
+#
+# A prompt Claude did take always runs UserPromptSubmit, which stamps
+# agent.json. So agent_prompt records when each prompt went (PQ_SENT_AT), and a
+# record stamped after it is the proof it was taken. Until one shows up, on each
+# tick:
+#
+#   herdr says idle or done, the latest record is not a permission prompt, and
+#   SEND_GRACE has passed since the prompt or the last Enter: the prompt is
+#   sitting in the input box, and pq presses Enter on it - through the agent
+#   API, like everything else. Up to SEND_ENTERS times, then it is handed to
+#   you, once: `pq ls` reads `unsent`, counted into "needs you".
+#
+# Only Enter, never the text again: herdr cannot say whether the text arrived,
+# and a second copy would land behind the first in the same box. Enter is safe
+# when the guess is wrong - on an empty input box it does nothing. It is NOT
+# safe on a dialog, where it picks the default answer, and `agent send-keys`
+# does not refuse one the way `agent prompt` does. So a pane herdr calls
+# blocked, working or unknown, or whose hooks last recorded a permission
+# prompt, is never pressed.
+#
+# The comparison is strict. A record stamped in the same second as the send
+# could be the Stop of the turn before it, and taking that for proof would be
+# this bug again. A prompt that was taken goes on writing records - every tool
+# call, and the Stop at the end - so a later one settles it, and herdr calls the
+# agent working meanwhile, which is never pressed.
+#
+# While a prompt is outstanding check_quiet sends nothing of its own: a knock or
+# a nudge would only land behind the text already waiting.
+SEND_GRACE=60
+SEND_ENTERS=3
+
+check_sent() {                          # task_dir -> 0 nothing outstanding, 1 a prompt not taken yet
+  local d=$1 sent at pane nowsec since enters slug out rc code
+  sent=$(st "$d" PQ_SENT_AT); [ -n "$sent" ] || return 0
+  at=$(agent_event "$d" | cut -f2)
+  if [ -n "$at" ] && [ "$at" -gt "$sent" ]; then
+    st_clear "$d" PQ_SENT_AT PQ_ENTERS PQ_ENTER_AT
+    [ "$(st "$d" PQ_QUIET)" = unsent ] && st_set "$d" PQ_QUIET ""
+    return 0
+  fi
+  pane=$(task_pane "$d"); [ -n "$pane" ] || return 1
+  case "$(pane_state "$pane")" in idle|done) ;; *) return 1 ;; esac
+  agent_blocked "$d" && return 1
+  nowsec=$(epoch); since=$(st "$d" PQ_ENTER_AT); since=${since:-$sent}
+  [ $(( nowsec - since )) -ge "$SEND_GRACE" ] || return 1
+  slug=$(slug_of "$d")
+  enters=$(st "$d" PQ_ENTERS); enters=${enters:-0}
+  if [ "$enters" -ge "$SEND_ENTERS" ]; then
+    [ "$(st "$d" PQ_QUIET)" = unsent ] || { st_set "$d" PQ_QUIET unsent
+      warn "$slug: its prompt is still not taken after pressing Enter $enters times - look at $pane"; }
+    return 1
+  fi
+  out=$(herdr_api agent send-keys "$pane" enter); rc=$?
+  code=$(herdr_err "$out")
+  if [ -z "$code" ] && [ "$rc" != 0 ]; then code="herdr exited $rc"; fi
+  # Counted either way, so a herdr that keeps refusing is bounded too.
+  enters=$(( enters + 1 ))
+  st_set "$d" PQ_ENTERS "$enters"; st_set "$d" PQ_ENTER_AT "$nowsec"
+  if [ -n "$code" ]; then
+    warn "$slug: its prompt was never taken, and pressing Enter in $pane failed ($code) - try $enters of $SEND_ENTERS"
+  else
+    msg "$slug: its prompt sat untaken in $pane for $(( (nowsec - sent) / 60 ))m - pressed Enter (try $enters of $SEND_ENTERS)"
+  fi
+  return 1
+}
+
 check_quiet() {                         # task_dir
   local d=$1 pane slug nowsec ev at err msg since mark
   pane=$(task_pane "$d"); [ -n "$pane" ] || return 0
+  check_sent "$d" || return 0                    # a prompt not taken yet: nothing on top of it
   IFS=$'\t' read -r ev at err msg <<<"$(agent_event "$d")"
   [ -n "$ev" ] || return 0                       # no agent.json: no signal
   [ "$ev" = permission ] && return 0             # recorded, and left for you
@@ -2328,7 +2405,7 @@ check_quiet() {                         # task_dir
     fi
     mark=$(st "$d" PQ_ERR_AT)
     [ -n "$mark" ] && [ $(( nowsec - mark )) -lt "$ERROR_RETRY" ] && return 0
-    code=$(agent_prompt "$pane" "Continue with what you were doing.") || {
+    code=$(agent_prompt "$d" "Continue with what you were doing.") || {
       warn "$slug: stopped on $err (\"$msg\") - could not knock ($code)"; return 0; }
     knocks=$(( knocks + 1 ))
     st_set "$d" PQ_ERR_KNOCKS "$knocks"; st_set "$d" PQ_ERR_AT "$nowsec"; st_set "$d" PQ_QUIET_SINCE "$nowsec"
@@ -2349,7 +2426,7 @@ check_quiet() {                         # task_dir
       warn "$slug: idle with no pull request after $nudges nudges - look at it"; }
     return 0
   fi
-  code=$(agent_prompt "$pane" "$(quiet_prompt "$(task_home "$d")" $(( (nowsec - since) / 60 )))") || {
+  code=$(agent_prompt "$d" "$(quiet_prompt "$(task_home "$d")" $(( (nowsec - since) / 60 )))") || {
     warn "$slug: gone quiet with no pull request - could not nudge it ($code)"; return 0; }
   nudges=$(( nudges + 1 ))
   st_set "$d" PQ_NUDGES "$nudges"; st_set "$d" PQ_QUIET_SINCE "$nowsec"
@@ -2360,7 +2437,7 @@ check_quiet() {                         # task_dir
 # agent you have since set going again is simply working.
 quiet_cell() {                          # task_dir pane_state
   case "$2" in idle|done) ;; *) return 0 ;; esac
-  case "$(st "$1" PQ_QUIET)" in error|quiet) printf '%s' "$(st "$1" PQ_QUIET)" ;; esac
+  case "$(st "$1" PQ_QUIET)" in error|quiet|unsent) printf '%s' "$(st "$1" PQ_QUIET)" ;; esac
 }
 
 # One `gh` lookup per dispatched branch, concurrently. Only tasks that have been
@@ -3237,7 +3314,7 @@ cmd_ls() {
     repo=$(hdr "$d/plan.md" repo)
     agent=$(agent_cell "$d" "$st")
     case "$agent" in
-      permission|gone|exited|blocked|unknown|quiet|error|failed) needs=$((needs + 1)) ;;
+      permission|gone|exited|blocked|unknown|quiet|unsent|error|failed) needs=$((needs + 1)) ;;
       dead\ *|stalled\ *|held\ *)                     needs=$((needs + 1)) ;;
       naming\ failed|blocker\ gone)                   needs=$((needs + 1)) ;;
       review\ lapsed|ci\ failed|conflict|new\ review)  needs=$((needs + 1)) ;;
@@ -4165,15 +4242,24 @@ agent_start() {                         # task_dir pane model effort -> 0 an age
   return 1
 }
 
-# Prints the error code when there is one. 0 sent, 2 the agent is blocked on a
-# dialog (the prompt was not sent, and will go on the first tick after it is
-# answered), 1 anything else.
-agent_prompt() {                        # pane text
-  local out rc code
-  out=$(herdr_api agent prompt "$1" "$2"); rc=$?
+# The one way pq talks to a task's agent. Prints the error code when there is
+# one. 0 sent, 2 the agent is blocked on a dialog (the prompt was not sent, and
+# will go on the first tick after it is answered), 1 anything else.
+#
+# Sent is not taken: herdr has written the text and the Enter, and the agent may
+# still not have started a turn. So the send is stamped, from just before it
+# went, and check_sent waits for the agent's hooks to show it was taken - see
+# "a prompt that was typed but never sent".
+agent_prompt() {                        # task_dir text
+  local d=$1 out rc code sent
+  sent=$(epoch)
+  out=$(herdr_api agent prompt "$(task_pane "$d")" "$2"); rc=$?
   code=$(herdr_err "$out")
   if [ -z "$code" ] && { [ "$rc" != 0 ] || [ -z "$out" ]; }; then code="herdr exited $rc with no answer"; fi
-  [ -z "$code" ] && return 0
+  if [ -z "$code" ]; then
+    st_set "$d" PQ_SENT_AT "$sent"; st_clear "$d" PQ_ENTERS PQ_ENTER_AT
+    return 0
+  fi
   printf '%s' "$code"
   [ "$code" = agent_blocked ] && return 2
   return 1
@@ -4360,7 +4446,7 @@ dispatch_task() {                       # task_dir  -> 0 launched, 1 failed, 2 w
   [ -n "$parent" ] && pnum=$(pr_get "$repo" "$parent" | cut -f1)
   prompt=$(dispatch_prompt "$(task_home "$d")" "$parent" "$pnum")
   local code rc
-  code=$(agent_prompt "$pane" "$prompt"); rc=$?
+  code=$(agent_prompt "$d" "$prompt"); rc=$?
   if [ "$rc" = 2 ]; then
     # On a dialog - a trust prompt, say. Not the task's failure: it goes on the
     # first tick after somebody answers, and is said once rather than every tick.
@@ -4719,7 +4805,7 @@ stack_restack() {                       # task_dir dry onto fp own pnum [onto_sh
   [ "$onto" = default ] && done_word="asked its agent to move it onto $defb"
   [ "$dry" = 1 ] && { msg "would prompt $slug - $word"; return 0; }
   local code rc
-  code=$(agent_prompt "$(task_pane "$d")" \
+  code=$(agent_prompt "$d" \
            "$(restack_prompt "$onto" "$own" "$pnum" "$parent" "$defb" "$branch" "$(st "$d" PQ_STACK_FORK)")"); rc=$?
   case "$rc" in
     0)
@@ -5976,7 +6062,7 @@ review_task() {                         # task_dir dry
 review_deliver() {                      # task_dir text okmsg staged
   local d=$1 text=$2 okmsg=$3 staged=${4:-} slug code rc
   slug=$(slug_of "$d")
-  code=$(agent_prompt "$(task_pane "$d")" "$text"); rc=$?
+  code=$(agent_prompt "$d" "$text"); rc=$?
   case "$rc" in
     0)
       st_set "$d" PQ_REVIEW prompted; st_set "$d" PQ_REVIEW_PROMPTED "$(now)"; st_set "$d" PQ_REVIEW_WAIT ""
@@ -6651,7 +6737,7 @@ watch_task() {                          # task_dir dry
     fi
   fi
   local code rc
-  code=$(agent_prompt "$(task_pane "$d")" "$(watch_prompt "$need" "$pr" "$base" "$what" "$branch" "$fork" "$onto")"); rc=$?
+  code=$(agent_prompt "$d" "$(watch_prompt "$need" "$pr" "$base" "$what" "$branch" "$fork" "$onto")"); rc=$?
   case "$rc" in
     0)
       st_set "$d" PQ_WATCH_ASKED "$need"; st_set "$d" PQ_WATCH_NEEDS ""; st_set "$d" PQ_WATCH_WAIT ""

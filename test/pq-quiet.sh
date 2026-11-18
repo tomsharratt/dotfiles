@@ -41,6 +41,12 @@ case "\$1 \$2" in
       printf '{"error":{"code":"%s","message":"stub"},"id":"cli:agent:prompt"}\n' "\$(cat "$STUBBIN/.prompt-fail")"; exit 0
     fi
     printf '{"id":"cli:agent:prompt","result":{"submitted":true}}\n'; exit 0 ;;
+  "agent send-keys")
+    { for a in "\$@"; do printf '%s\t' "\$a"; done; printf '\n'; } >> "$HERDR_LOG"
+    if [ -f "$STUBBIN/.keys-fail" ]; then
+      printf '{"error":{"code":"%s","message":"stub"},"id":"cli:agent:send-keys"}\n' "\$(cat "$STUBBIN/.keys-fail")" >&2; exit 1
+    fi
+    printf '{"id":"cli:agent:send-keys","result":{}}\n'; exit 0 ;;
 esac
 exit 1
 EOF
@@ -86,14 +92,19 @@ set_panes() {                           # "pane<TAB>agent<TAB>status" lines
                 agent_status: (if (.[2] // "") == "" then null else .[2] end) })
           | { result: { snapshot: { panes: . } } }' <<<"$1" > "$PANES_JSON"
 }
-rec() {                                 # task_dir event [error message] - what a hook writes, stamped now
+# A hook always lands after whatever pq did before it, so the clock moves on a
+# second first: a record stamped in the same second as a prompt is not proof the
+# prompt was taken (see check_sent).
+rec() {                                 # task_dir event [error message] - what a hook writes, stamped a second on
+  later 1
   jq -nc --arg e "$2" --argjson at "$FAKE_NOW" --arg err "${3:-}" --arg m "${4:-}" \
     '{event:$e,at:$at} + (if $err == "" then {} else {error:$err,message:$m} end)' \
     > "$(task_home "$1")/agent.json"
 }
 prompts() { grep -c "^agent	prompt	" "$HERDR_LOG" 2>/dev/null || true; }
+enters() { grep -c "^agent	send-keys	" "$HERDR_LOG" 2>/dev/null || true; }
 prompt_text() { grep "^agent	prompt	" "$HERDR_LOG" | tail -1 | cut -f4; }
-reset_logs() { : > "$HERDR_LOG"; rm -f "$STUBBIN/.prompt-fail"; }
+reset_logs() { : > "$HERDR_LOG"; rm -f "$STUBBIN/.prompt-fail" "$STUBBIN/.keys-fail"; }
 
 mk_task() {                             # state prio slug pane -> task_dir
   local d
@@ -143,15 +154,17 @@ later "$QUIET_AFTER"; eq "$(check_quiet "$R" 2>&1)" "" "once"
 set_panes "$(printf 'w1:p1\tclaude\tworking')"
 eq "$(agent_cell "$R" running)" "working" "set going again, it simply reads as working"
 
-echo "== pq's own nudge restarts the stretch, not the record ==" >&2
+echo "== the stretch runs from the later of the record and pq's own nudge ==" >&2
 reset_logs
 N=$(mk_task running 19 nudgeclock w1:p2)
 set_panes "$(printf 'w1:p2\tclaude\tidle')"
 rec "$N" idle
 later "$QUIET_AFTER"; check_quiet "$N" >/dev/null 2>&1
 eq "$(prompts)" "1" "nudged"
+rec "$N" working                               # it took the nudge, and the turn was cut short
 later $(( QUIET_AFTER - 1 )); check_quiet "$N" >/dev/null 2>&1
-eq "$(prompts)" "1" "not again until a full QUIET_AFTER after the nudge"
+eq "$(prompts)" "1" "not again until a full QUIET_AFTER after the turn it started"
+eq "$(enters)" "0" "and a nudge that was taken is never pressed on"
 later 1; check_quiet "$N" >/dev/null 2>&1
 eq "$(prompts)" "2" "then it is"
 
@@ -204,6 +217,7 @@ later "$ERROR_RETRY"; check_quiet "$E" >/dev/null 2>&1
 eq "$(prompts)" "2" "and again once it is due"
 for n in 3 4 5 6; do rec "$E" error overloaded "API Error: 529 ($n)"; later "$ERROR_RETRY"; check_quiet "$E" >/dev/null 2>&1; done
 eq "$(st "$E" PQ_ERR_KNOCKS)" "6" "up to ERROR_KNOCKS"
+rec "$E" error overloaded "API Error: 529 (7)"   # the sixth knock was taken, and failed too
 later "$ERROR_RETRY"; out=$(check_quiet "$E" 2>&1)
 eq "$(prompts)" "6" "and no further"
 has "$out" "after 6 knocks - look at it" "handed to you"
@@ -254,6 +268,115 @@ out=$(check_quiet "$K" 2>&1)
 has "$out" "could not knock (agent_blocked)" "said"
 eq "$(st "$K" PQ_ERR_KNOCKS)" "" "and not counted"
 
+echo "== a dispatch prompt typed but never taken is pressed Enter on ==" >&2
+# otp-12e-purchase-tax-quote: herdr said the prompt was submitted, the text sat in
+# the input box, and no hook ever wrote agent.json.
+reset_logs
+U=$(mk_task running 30 unsent w9:p1)
+set_panes "$(printf 'w9:p1\tclaude\tidle')"
+agent_prompt "$U" "Read the plan and carry it out." >/dev/null
+eq "$(st "$U" PQ_SENT_AT)" "$FAKE_NOW" "the send is stamped"
+check_quiet "$U" >/dev/null 2>&1
+eq "$(enters)" "0" "not inside SEND_GRACE - it may simply not have landed yet"
+later $(( SEND_GRACE - 1 )); check_quiet "$U" >/dev/null 2>&1
+eq "$(enters)" "0" "nor a second before it"
+later 1; out=$(check_quiet "$U" 2>&1)
+eq "$(enters)" "1" "at SEND_GRACE, with no record since, Enter is pressed"
+eq "$(grep "^agent	send-keys	" "$HERDR_LOG" | tail -1)" "$(printf 'agent\tsend-keys\tw9:p1\tenter\t')" \
+  "through the agent API, on the task's pane, and only Enter"
+eq "$(prompts)" "1" "the text is never sent again"
+has "$out" "its prompt sat untaken in w9:p1 for 1m - pressed Enter (try 1 of 3)" "said in the log"
+later 30; check_quiet "$U" >/dev/null 2>&1
+eq "$(enters)" "1" "not again inside SEND_GRACE of the last press"
+
+echo "== a record stamped after the send is the proof it was taken ==" >&2
+rec "$U" working
+later "$SEND_GRACE"; check_quiet "$U" >/dev/null 2>&1
+eq "$(enters)" "1" "no more Enters once a hook has fired"
+eq "$(st "$U" PQ_SENT_AT)$(st "$U" PQ_ENTERS)$(st "$U" PQ_ENTER_AT)" "" "and the send is settled"
+
+echo "== a record in the same second as the send is not proof ==" >&2
+# The Stop of the turn before can land in the very second pq sends.
+reset_logs
+S=$(mk_task running 31 samesec w9:p2)
+set_panes "$(printf 'w9:p2\tclaude\tidle')"
+rec "$S" idle
+agent_prompt "$S" "follow-up" >/dev/null
+later "$SEND_GRACE"; check_quiet "$S" >/dev/null 2>&1
+eq "$(enters)" "1" "a record no later than the send leaves it outstanding"
+
+echo "== Enter is never pressed on a pane that might be on a dialog, or busy ==" >&2
+for state in blocked unknown working; do
+  reset_logs
+  B=$(mk_task running 3$RANDOM "never-$state" w9:p3)
+  set_panes "$(printf 'w9:p3\tclaude\t%s' "$state")"
+  agent_prompt "$B" "anything" >/dev/null
+  later $(( SEND_GRACE * 10 )); check_quiet "$B" >/dev/null 2>&1
+  eq "$(enters)" "0" "herdr says $state: no Enter"
+done
+reset_logs
+P=$(mk_task running 32 permrec w9:p4)
+set_panes "$(printf 'w9:p4\tclaude\tidle')"
+agent_prompt "$P" "anything" >/dev/null
+jq -nc --argjson at $(( FAKE_NOW - 5 )) '{event:"permission",at:$at}' > "$(task_home "$P")/agent.json"
+later $(( SEND_GRACE * 10 )); check_quiet "$P" >/dev/null 2>&1
+eq "$(enters)" "0" "the hooks last recorded a permission prompt: no Enter, whatever herdr says"
+
+echo "== a done task's follow-up is covered too ==" >&2
+reset_logs
+F=$(mk_task "done" 33 followup w9:p5)
+set_panes "$(printf 'w9:p5\tclaude\tdone')"
+rec "$F" idle
+agent_prompt "$F" "Mark it ready." >/dev/null
+later "$SEND_GRACE"; check_quiet "$F" >/dev/null 2>&1
+eq "$(enters)" "1" "herdr's done is a settled pane, and is pressed"
+
+echo "== knocks and nudges hold off while a prompt is outstanding ==" >&2
+reset_logs
+H=$(mk_task running 34 holdoff w9:p6)
+set_panes "$(printf 'w9:p6\tclaude\tidle')"
+rec "$H" error server_error "API Error: 500"
+check_quiet "$H" >/dev/null 2>&1
+eq "$(prompts)" "1" "knocked"
+later $(( ERROR_RETRY * 2 )); check_quiet "$H" >/dev/null 2>&1
+eq "$(prompts)" "1" "the knock was never taken: no second knock on top of it"
+eq "$(enters)" "1" "it is pressed instead"
+reset_logs
+Q=$(mk_task running 35 quietheld w9:p7)
+set_panes "$(printf 'w9:p7\tclaude\tidle')"
+agent_prompt "$Q" "dispatch" >/dev/null
+later $(( QUIET_AFTER * 2 )); check_quiet "$Q" >/dev/null 2>&1
+eq "$(prompts)" "1" "an untaken dispatch prompt is never nudged on"
+
+echo "== past SEND_ENTERS it is handed to you, once ==" >&2
+reset_logs
+G2=$(mk_task running 36 giveup w9:p8)
+set_panes "$(printf 'w9:p8\tclaude\tidle')"
+agent_prompt "$G2" "dispatch" >/dev/null
+for _ in 1 2 3; do later "$SEND_GRACE"; check_quiet "$G2" >/dev/null 2>&1; done
+eq "$(enters)" "3" "up to SEND_ENTERS"
+later "$SEND_GRACE"; out=$(check_quiet "$G2" 2>&1)
+eq "$(enters)" "3" "and no further"
+has "$out" "its prompt is still not taken after pressing Enter 3 times - look at w9:p8" "handed to you"
+eq "$(agent_cell "$G2" running)" "unsent" "pq ls says so"
+LS=$(PQ_WIDTH=200 main ls 2>&1)
+has "$LS" "unsent" "in the listing"
+later "$SEND_GRACE"; eq "$(check_quiet "$G2" 2>&1)" "" "said once"
+rec "$G2" working                              # you pressed Enter yourself
+check_quiet "$G2" >/dev/null 2>&1
+eq "$(st "$G2" PQ_QUIET)" "" "a record after the send clears it"
+eq "$(agent_cell "$G2" running)" "idle" "and it reads as herdr says again"
+
+echo "== a press herdr refuses is said, and still counted ==" >&2
+reset_logs
+R2=$(mk_task running 37 keysfail w9:p9)
+set_panes "$(printf 'w9:p9\tclaude\tidle')"
+agent_prompt "$R2" "dispatch" >/dev/null
+printf 'agent_not_found' > "$STUBBIN/.keys-fail"
+later "$SEND_GRACE"; out=$(check_quiet "$R2" 2>&1)
+has "$out" "pressing Enter in w9:p9 failed (agent_not_found) - try 1 of 3" "said"
+eq "$(st "$R2" PQ_ENTERS)" "1" "and counted, so a herdr that keeps refusing is bounded"
+
 echo "== through tick_body ==" >&2
 reset_logs
 rm -rf "$PQ_HOME/running" "$PQ_HOME/done"; mkdir -p "$PQ_HOME/running" "$PQ_HOME/done"
@@ -265,6 +388,16 @@ later "$QUIET_AFTER"
 : > "$PR_CACHE"; : > "$PR_ANS"
 tick_body 0 0 >/dev/null 2>&1
 eq "$(st "$T" PQ_NUDGES)" "1" "a tick nudges a quiet running agent"
+reset_logs
+T2=$(mk_task running 18 tickunsent w8:p2)
+T3=$(mk_task "done" 19 tickdone w8:p3)
+set_panes "$(printf 'w8:p2\tclaude\tidle\nw8:p3\tclaude\tidle')"
+agent_prompt "$T2" "dispatch" >/dev/null; agent_prompt "$T3" "follow-up" >/dev/null
+later "$SEND_GRACE"
+: > "$PR_CACHE"; : > "$PR_ANS"
+tick_body 0 0 >/dev/null 2>&1
+eq "$(st "$T2" PQ_ENTERS)" "1" "a tick presses Enter on a running task's untaken prompt"
+eq "$(st "$T3" PQ_ENTERS)" "1" "and on a done task's"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail" >&2
 [ "$fail" -eq 0 ]
