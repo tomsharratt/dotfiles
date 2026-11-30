@@ -105,6 +105,7 @@ name_all
 db2=$(task_of "$B"); dc2=$(task_of "$C")
 eq "$(cut -f2,3 "$dc2/after")" "$(printf '%s\t%s' "$REPO" "$(hdr "$db2/plan.md" branch)")" "named: the third waits on the second's branch"
 eq "$(submit "$M")" "nothing new to queue" "the same manifest again queues nothing"
+eq "$(main ls --json 2>/dev/null | jq -r --arg s "$B" '.[] | select(.source == $s) | .task')" "$(slug_of "$db2")" "pq ls --json shows each task's source plan"
 
 echo "== across repos and a design ==" >&2
 reset

@@ -3740,6 +3740,7 @@ cmd_ls() {
         --arg tier "$(st "$d" PQ_TIER)" --arg tier_why "$(tier_why "$d")" \
         --arg app_lines "$(st "$d" PQ_TIER_LINES)" --arg oversize "$(st "$d" PQ_TIER_OVER)" \
         --arg plan_review "$(hdr "$d/plan.md" review)" --arg budget "$(hdr "$d/plan.md" budget)" \
+        --arg source "$(hdr "$d/plan.md" source)" \
         --arg stack_parent "$(st "$d" PQ_STACK_PARENT)" --arg stack "$(st "$d" PQ_STACK)" \
         --arg restack "$(stack_json "$d")" \
         --arg cost "$(cost_sum "$d")" \
@@ -3760,7 +3761,7 @@ cmd_ls() {
           review: ($review|str), review_result: ($review_result|str),
           security: ($security|str), security_result: ($security_result|str),
           visual: ($visual|str), visual_result: ($visual_result|str),
-          plan_review: ($plan_review|str), budget: ($budget|num),
+          plan_review: ($plan_review|str), budget: ($budget|num), source: ($source|str),
           tier: ($tier|str), tier_why: ($tier_why|str), app_lines: ($app_lines|num),
           oversize: ($oversize == "1"),
           design: (if $design == "" then [] else ($design | split(", ")) end),
