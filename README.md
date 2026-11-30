@@ -654,8 +654,9 @@ One line, because a real review is never that short, while a review of rate-limi
 What follows is an ordinary failed try with `limit` for its result: it is retried after ten minutes, then given up on, and the follow-up says the reviewer hit the usage limit and asks for a self-review.
 A security reviewer's limit line is never posted on the pull request as its report.
 
-A gate that nobody is going to close is `lapsed`: the agent has exited, or has sat idle past the wrap-up grace with the draft still open.
+A gate that nobody is going to close is `lapsed`: the agent has sat idle past the wrap-up grace with the draft still open, or it has exited and could not be resumed (see "Resuming a gone agent").
 That is warned about once, counts into "needs you", and reads `review lapsed` in `pq ls` - the comments are there, and resolving them is yours.
+An agent that is gone when its follow-up is due is resumed first, and the follow-up goes to it on the next tick.
 
 #### The second review
 
@@ -781,6 +782,17 @@ An agent that comes back from a failure without a new commit or a rerun, one tha
 While the agent is on it, the row reads `fixing ci`, `fixing conflict` or `answering review`.
 A stacked task whose layer below has moved is not prompted about a conflict at all while its restack is due, since the restack is the fix (see "Building on another task"); its row reads `restacking`, `restack` or `parent closed` instead.
 An agent whose slot had already been released takes it back while it works, so the cap can be passed by one for as long as a fix takes - the same soft overshoot the review follow-up accepts, since fixing a pull request that is about to merge is worth more than starting the next task a turn sooner.
+
+#### Resuming a gone agent
+
+A herdr restart, a reboot or a closed workspace leaves a task whose agent is gone while its worktree, branch and pull request are fine.
+Handing that to you loses the conversation, so wherever `pq` would hand a task over because "its agent is gone" - the watch, the review gate's follow-up, second review and finish prompt, and the restack - it brings the agent back first and prompts it on the next tick, once it reads idle.
+Dispatch starts the implementer with `--session-id <uuid>` and records it as `PQ_SESSION`; a task dispatched before that uses the newest implementer session in its `cost/` ledger.
+Where the pane reads `noagent` the agent is started again in that pane; where it reads `missing`, `herdr workspace create --cwd <worktree>` opens a new workspace and the new `PQ_WORKSPACE` and `PQ_PANE` are recorded.
+Either way it is `claude --resume <session>` with the task's own model, effort and settings, so the conversation and its system prompt come back whole, and the run log says `resumed <slug>'s agent (session <id>) in a new workspace` or `in its pane`.
+A reaped task, a gone worktree, a settled pull request or a task with no session id is never revived.
+Two tries per need (`PQ_REVIVES`, cleared when a prompt next lands), then the hand-over reads as before.
+A revived agent counts as live for the cap, the same soft overshoot the watch already accepts.
 
 #### The review tier
 
