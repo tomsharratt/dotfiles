@@ -7,6 +7,7 @@ user-invocable: false
 # Planning, shared
 
 This is what every kind of planning shares.
+Sections 1 to 5 are for the planning skills; `/queue` reads only section 6, the plan lines, and the doc's Engineering part from section 3.
 The skill that loaded you shapes the doc; this says how to work and what each plan carries.
 
 ## 1. Where it is
@@ -20,7 +21,7 @@ Name any new files under `db/migrate/` the fast-forward brought, since the runni
 
 ## 2. Investigate and interview
 
-Do it as `AGENTS.md` says.
+Do it as Tom's global agent instructions (`~/.claude/CLAUDE.md`) say.
 A design is drawn as an artifact in a background fork, written to `~/.claude/plans/designs/<Name>.dc.html` and published privately from that path.
 Ask the questions that shape the work first, then keep interviewing while the fork draws.
 
@@ -29,7 +30,8 @@ Ask the questions that shape the work first, then keep interviewing while the fo
 Create one Claude Doc for the work, shaped by the calling skill.
 It always ends in its Engineering part:
 
-- the pull-request line as a table, with these columns: order, title, what it changes, `Review`, `Budget`, `Model`, `Effort`, `Hold`;
+- the pull-request line as a table, with these columns: order, title, what it changes, `Review`, `Budget`, `Model`, `Effort`, `Hold`, `Kind`, `Repo`, `Design file`, `Design artifact`, `Plan file` (empty until `/queue` writes it);
+- below the table, the manifest path once `/queue` has written it;
 - then the shared context and evidence every plan file will repeat.
 
 Open questions go in as comments on the words they are about.
@@ -39,7 +41,9 @@ Not armed: say so, and tell him to answer in the session.
 
 ## 4. Revise from comments
 
-Answer each comment sent to Claude in its own thread, and make the change it asks for.
+Answer each comment with the Claude Docs `create` tool, as an utterance whose parent is the thread root, and make the change it asks for with `update` and `answering` set to that root.
+Never reply through `ArtifactComments`: that reply lands in a relay thread that never reaches the doc.
+Use `ArtifactComments` only to watch.
 Keep the Engineering part and the rest of the doc in step.
 
 ## 5. Never queue
@@ -47,14 +51,14 @@ Keep the Engineering part and the rest of the doc in step.
 Write no plan file and no manifest, and run no `pq submit` here.
 Queueing is `/queue`'s, and only Tom starts it.
 When Tom says something like "queue it" or "ship it", tell him to run `/queue`.
-Approval never means implementing: never change a tracked file, commit or push.
+Approval never means implementing: never change a tracked file (the fast-forward in section 1 excepted), commit or push.
 Updating an untracked planning note the plan names (a roadmap, say) is fine.
 
 ## 6. The plan lines
 
 Each row of the line carries these, and `/queue` writes them as lines in its plan file:
 
-- `Review: deep|skim|visual` and `Budget: <N> app lines`, as `AGENTS.md` defines them.
+- `Review: deep|skim|visual` and `Budget: <N> app lines`, as Tom's global agent instructions define them.
 - `Model:` and `Effort:`: `sonnet` and `medium` by default; `opus` and `medium` for a `Kind: design` plan; `opus` and `high` only for a plan that touches a very sensitive area (credentials and sessions, moving money, tenant isolation), and sparingly.
   A plan asking for `/security-review` is not by itself a reason for `high`.
 - `Hold: <reason>` only for a gate outside pq, such as a deploy or a bake check.

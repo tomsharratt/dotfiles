@@ -13,7 +13,8 @@ Personal dotfiles for macOS. Manages:
 - `~/.local/bin/pq` - plan queue: holds Claude Code plans and runs them as unattended implementer sessions, one worktree each, via `wt`.
 - `~/.claude/settings.json` - Claude Code settings. Agent status now comes from Herdr's built-in Claude integration (`herdr integration install claude`), which installs a `SessionStart` hook. Git-tracked for reference but applied manually - `install.sh` does not touch `~/.claude`.
 - `~/.claude/skills/design-review` - the `/design-review` skill: an independent review of a built UI against its design, run by `pq` on every pull request built from a design that draws a screen, and usable on its own. Applied manually, as a symlink: `ln -s ~/projects/dotfiles/.claude/skills/design-review ~/.claude/skills/design-review`.
-- `~/.claude/skills/{pq-planning,feature-plan,bug-plan,tweak-plan,queue}` - the planning skills: `/feature-plan`, `/bug-plan` and `/tweak-plan` plan in the desktop app's Code tab as a Claude Doc, and `/queue` (only Tom can start it) writes the plan files and manifest and runs `pq submit`; `pq-planning` is shared and hidden from the slash menu. Applied manually, as symlinks: `for s in pq-planning feature-plan bug-plan tweak-plan queue; do ln -s ~/projects/dotfiles/.claude/skills/$s ~/.claude/skills/$s; done`.
+- `~/.claude/skills/{pq-planning,feature-plan,bug-plan,tweak-plan,queue}` - the planning skills: `/feature-plan`, `/bug-plan` and `/tweak-plan` plan in the desktop app's Code tab as a Claude Doc, and `/queue` (only Tom can start it) writes the plan files and manifest and runs `pq submit`; `pq-planning` is shared and hidden from the slash menu.
+  Applied manually, as symlinks: `for s in pq-planning feature-plan bug-plan tweak-plan queue; do ln -s ~/projects/dotfiles/.claude/skills/$s ~/.claude/skills/$s; done`.
 - `AGENTS.md` - global agent instructions, read by Claude Code via the `~/.claude/CLAUDE.md` symlink (mirrors `~/AGENTS.md`). Git-tracked for reference but applied manually - the sync scripts don't touch it.
 - Hack Nerd Font.
 
@@ -219,7 +220,7 @@ Tom starts the skill that fits the work in the Code tab, on the repo: `/feature-
 Each investigates, interviews him, and writes the plan as a Claude Doc (with design artifacts as needed) he corrects by commenting.
 None of them ever queues: `/queue` does, and only he can start it.
 It writes the series' plan files and a manifest from the doc, and runs `pq submit <manifest>`; running it again later queues only what is new.
-It is for that skill, not for typing: it asks nothing, needs no terminal, and prints what it queued, or every error it found, for the session to read.
+`pq submit` is for that skill, not for typing: it asks nothing, needs no terminal, and prints what it queued, or every error it found, for the session to read.
 
 ```json
 {
@@ -802,7 +803,7 @@ App lines are the lines added outside tests and outside generated files and lock
 The 400 cap is a constant; the budget a plan states is what planning splits work by, about 300 app lines per pull request, and it is only reported against here.
 
 The tier is shown where you triage: the label, a line `pq` owns at the very top of the description - `**Review: deep** - planned skim, 1 migration, 165 of 200 budgeted app lines` - found again by its trailing `<!-- pq:tier -->` marker so it is replaced rather than repeated, and the PR column of `pq ls`, which reads `#7344 deep` where it read `#7344 open` (`skim oversize` when it is both).
-`pq ls --json` carries `tier`, `tier_why`, `app_lines`, `oversize`, `plan_review` and `budget`.
+`pq ls --json` carries `tier`, `tier_why`, `app_lines`, `oversize`, `plan_review`, `budget` and `source` (the plan file the task was added from).
 It is worked out on the first tick the pull request is open, not a draft and past its gate, and again whenever its head moves - the tick's own pull request lookup carries the head commit, so a pull request that has not moved costs no call at all.
 The labels are created in a repository the first time an edit finds one missing.
 A failure to read the files or threads, or to label, is warned about once and tried again on the next tick.
