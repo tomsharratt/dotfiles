@@ -537,7 +537,7 @@ gum_reset; gum_answer "@1"; gum_answer ""; gum_answer ""
 ( add_wizard() { mk_task queue 005 raced "$REPO" tom/raced "$PQ_PLANS_DIR/wiring.md" >/dev/null; }
   cd "$REPO" && main add ) >/dev/null 2>"$PQ_HOME/.race.err" && bad "the second add of one plan should stop" || ok
 case "$(cat "$PQ_HOME/.race.err")" in
-  *"this plan was added while you were answering - nothing was added"*) ok ;;
+  *"this plan has already been added - nothing was added"*) ok ;;
   *) bad "and say why (got: $(cat "$PQ_HOME/.race.err"))" ;;
 esac
 eq "$(find "$PQ_HOME/new" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" "0" "nothing lands in new/"
