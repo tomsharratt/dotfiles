@@ -791,7 +791,12 @@ Dispatch starts the implementer with `--session-id <uuid>` and records it as `PQ
 Where the pane reads `noagent` the agent is started again in that pane; where it reads `missing`, `herdr workspace create --cwd <worktree>` opens a new workspace and the new `PQ_WORKSPACE` and `PQ_PANE` are recorded.
 Either way it is `claude --resume <session>` with the task's own model, effort and settings, so the conversation and its system prompt come back whole, and the run log says `resumed <slug>'s agent (session <id>) in a new workspace` or `in its pane`.
 A reaped task, a gone worktree, a settled pull request or a task with no session id is never revived.
-Two tries per need (`PQ_REVIVES`, cleared when a prompt next lands), then the hand-over reads as before.
+Two failed tries (`PQ_REVIVES`, cleared when a prompt next lands), then the hand-over reads as before.
+It is only revived when the need would really be prompted: a condition its agent already had its goes at is handed over without a resume.
+The agent's last hook record is cleared on a resume, so a permission dialog the restart ended does not keep it reading blocked.
+A pane whose shell is not at the worktree root gets a new workspace too, since Claude keeps sessions per directory; a workspace opened for a resume that then fails is closed.
+A task still short of its pull request is resumed as well, and the quiet check knocks on it once it reads idle.
+At the review gate the very prompt it was last given is sent again once it is back.
 A revived agent counts as live for the cap, the same soft overshoot the watch already accepts.
 
 #### The review tier

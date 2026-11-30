@@ -118,7 +118,7 @@ has "$(start_line)" "--resume	sess-gone" "resuming the recorded session"
 has "$(start_line)" "--model	sonnet" "with the plan's model"
 eq "$(st "$D" PQ_PANE)" "w9:p1" "the new pane is recorded"
 eq "$(st "$D" PQ_WORKSPACE)" "w9" "and its workspace"
-has "$out" "resumed gone's agent (session sess-gone) in a new workspace" "said in the log"
+has "$out" "gone: resumed its agent (session sess-gone) in a new workspace" "said in the log"
 
 echo "== a pane holding only a shell: reused ==" >&2
 reset_caches; reset_logs
@@ -188,6 +188,47 @@ set_panes ""
 review_task "$D" 0 >/dev/null 2>&1
 has "$(start_line)" "--resume	sess-gate" "a posted review resumes the agent"
 eq "$(st "$D" PQ_REVIEW)" "posted" "and still owes its follow-up"
+
+echo "== the same tick never revives twice, and the old hook record is cleared ==" >&2
+reset_caches; reset_logs
+D=$(mk_task twice w11:p1); set_panes ""
+perm_dir=$(task_home "$D"); mkdir -p "$perm_dir"; printf '{"event":"permission","at":1}' > "$perm_dir/agent.json"
+watch_task "$D" 0 >/dev/null 2>&1
+watch_task "$D" 0 >/dev/null 2>&1
+eq "$(starts)" "1" "the snapshot knows the agent is back"
+[ -f "$perm_dir/agent.json" ] && bad "agent.json should be cleared" || ok
+
+echo "== a need its agent already had its goes at is handed over, not revived ==" >&2
+reset_caches; reset_logs
+D=$(mk_task spent w12:p1); st_set "$D" PQ_WATCH_FIXES 3; set_panes ""
+out=$(watch_task "$D" 0 2>&1)
+eq "$(starts)" "0" "no resume"
+has "$out" "its agent has had 3 goes at fixing it" "handed over for the real reason"
+
+echo "== a shell outside the worktree root gets a new workspace; a failed start closes it ==" >&2
+reset_caches; reset_logs
+D=$(mk_task sub w13:p1)
+PIDX=$(printf 'w13:p1\t\t\t%s/sub\t%s/sub' "$WT" "$WT"); PIDX_OK=1
+touch "$STUBBIN/.start-fail"
+watch_task "$D" 0 >/dev/null 2>&1
+eq "$(creates)" "1" "opened a workspace rather than resume from a subdirectory"
+has "$(cat "$HERDR_LOG")" "workspace	close	w9" "and closed it when the start failed"
+
+echo "== the review gate sends a resumed agent its last prompt again ==" >&2
+reset_caches; reset_logs
+D=$(mk_task resend w14:p1); st_set "$D" PQ_REVIEW prompted
+printf 'finish it' > "$D/gate-prompt.txt"
+cache_row "$REPO" tom/resend 42 OPEN 1 master
+reset_caches; cache_row "$REPO" tom/resend 42 OPEN true master
+set_panes ""
+review_task "$D" 0 >/dev/null 2>&1
+eq "$(st "$D" PQ_REVIEW)" "prompted" "still prompted"
+eq "$(st "$D" PQ_REVIEW_RESEND)" "1" "owing the prompt"
+set_panes "$(printf 'w9:p1\tclaude\tidle')"
+review_task "$D" 0 >/dev/null 2>&1
+eq "$(grep -c '^agent	prompt	' "$HERDR_LOG")" "1" "sent once it reads idle"
+has "$(grep '^agent	prompt	' "$HERDR_LOG")" "finish it" "the same text"
+eq "$(st "$D" PQ_REVIEW_RESEND)" "" "and no longer owed"
 
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]
