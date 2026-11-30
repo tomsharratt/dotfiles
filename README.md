@@ -13,6 +13,7 @@ Personal dotfiles for macOS. Manages:
 - `~/.local/bin/pq` - plan queue: holds Claude Code plans and runs them as unattended implementer sessions, one worktree each, via `wt`.
 - `~/.claude/settings.json` - Claude Code settings. Agent status now comes from Herdr's built-in Claude integration (`herdr integration install claude`), which installs a `SessionStart` hook. Git-tracked for reference but applied manually - `install.sh` does not touch `~/.claude`.
 - `~/.claude/skills/design-review` - the `/design-review` skill: an independent review of a built UI against its design, run by `pq` on every pull request built from a design that draws a screen, and usable on its own. Applied manually, as a symlink: `ln -s ~/projects/dotfiles/.claude/skills/design-review ~/.claude/skills/design-review`.
+- `~/.claude/skills/{pq-planning,feature-plan,bug-plan,tweak-plan,queue}` - the planning skills: `/feature-plan`, `/bug-plan` and `/tweak-plan` plan in the desktop app's Code tab as a Claude Doc, and `/queue` (only Tom can start it) writes the plan files and manifest and runs `pq submit`; `pq-planning` is shared and hidden from the slash menu. Applied manually, as symlinks: `for s in pq-planning feature-plan bug-plan tweak-plan queue; do ln -s ~/projects/dotfiles/.claude/skills/$s ~/.claude/skills/$s; done`.
 - `AGENTS.md` - global agent instructions, read by Claude Code via the `~/.claude/CLAUDE.md` symlink (mirrors `~/AGENTS.md`). Git-tracked for reference but applied manually - the sync scripts don't touch it.
 - Hack Nerd Font.
 
@@ -214,7 +215,10 @@ The fourteen-digit prefix on a task directory is a UTC timestamp and nothing els
 
 #### Planning in the desktop app
 
-A planning session in the desktop app's Code tab writes its series' plan files and a manifest, and `/queue` runs `pq submit <manifest>`.
+Tom starts the skill that fits the work in the Code tab, on the repo: `/feature-plan` for a significant feature, `/bug-plan` for a bug fix, `/tweak-plan` for a small change.
+Each investigates, interviews him, and writes the plan as a Claude Doc (with design artifacts as needed) he corrects by commenting.
+None of them ever queues: `/queue` does, and only he can start it.
+It writes the series' plan files and a manifest from the doc, and runs `pq submit <manifest>`; running it again later queues only what is new.
 It is for that skill, not for typing: it asks nothing, needs no terminal, and prints what it queued, or every error it found, for the session to read.
 
 ```json
