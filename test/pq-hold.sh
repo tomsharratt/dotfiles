@@ -214,6 +214,15 @@ for v in none None n/a N/A no - ; do
   eq "$(plan_hold "$P")" "" "Hold: $v is no hold"
 done
 
+P=$(plan r3.md '# R3\n\n**Hold**: until the deploy lands\n')
+eq "$(plan_hold "$P")" "until the deploy lands" "bold on the key alone"
+P=$(plan r4.md '# R4\n\n**Hold: until the deploy lands**\n')
+eq "$(plan_hold "$P")" "until the deploy lands" "whole-line emphasis loses both halves"
+P=$(plan r5.md '# R5\n\nHold: `deploy_v2` is on prod\n')
+eq "$(plan_hold "$P")" "\`deploy_v2\` is on prod" "a backtick that belongs to the reason stays"
+P=$(plan r6.md '# R6\n\nHold: none - nothing outside pq gates this\n')
+eq "$(plan_hold "$P")" "" "none with an explanation is no hold"
+
 echo "== pq release of a task stacked on a ready parent ==" >&2
 reset_tasks
 git -C "$REPO" update-ref refs/remotes/origin/tom/parent refs/heads/master

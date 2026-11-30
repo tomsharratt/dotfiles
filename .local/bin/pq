@@ -1657,16 +1657,22 @@ plan_effort() {                         # plan_file -> low .. max, or nothing
 # Not read with plan_line: that strips every `*`, `_` and backtick from a value,
 # which is right for a one-word tier and wrong for a reason that names a
 # `deploy_v2`. Only the markers in front of the key and around its colon go.
-# `none`, `no`, `n/a` and `-` say there is no gate, so they are no hold.
+# A value that opens with `none`, `no`, `n/a` or `-` says there is no gate, so it
+# is no hold, whatever explanation follows.
 plan_hold() {                           # plan_file -> the reason, or nothing
   awk '
     /^[ \t]*(```|~~~)/ { fence = !fence; next }
     fence { next }
-    { l = $0; sub(/^[ \t>+*_`-]*/, "", l)
-      if (tolower(substr(l, 1, 5)) != "hold:") next
-      v = substr(l, 6); sub(/^[ \t*_`]+/, "", v); sub(/[ \t]+$/, "", v)
-      n = tolower(v); gsub(/[.*_`]/, "", n)
-      if (v != "" && n != "none" && n != "no" && n != "na" && n != "-" && n != "n/a") { print v; exit } }' "$1" 2>/dev/null
+    { l = $0; sub(/^[ \t>+-]*/, "", l)
+      emph = (l ~ /^[*_]/)
+      sub(/^[*_`]*/, "", l)
+      if (tolower(l) !~ /^hold[*_`]*[ \t]*:/) next
+      sub(/^[^:]*:/, "", l)
+      sub(/^[ \t]*[*_]*[ \t]*/, "", l)
+      sub(/[ \t]+$/, "", l)
+      if (emph) sub(/[*_]+$/, "", l)
+      split(l, w, /[ \t]+/); n = tolower(w[1]); gsub(/[.*_`]/, "", n)
+      if (l != "" && n != "none" && n != "no" && n != "na" && n != "-" && n != "n/a") { print l; exit } }' "$1" 2>/dev/null
 }
 # The value of every `<Key>:` line outside a code fence, in order, emphasis and
 # list markers stripped, the key matched without regard to case. Every one, so a
