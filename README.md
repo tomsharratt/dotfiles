@@ -200,6 +200,7 @@ pq add                   pick a plan not yet added and add it; asks model, effor
 pq after <task>          what a task builds on or waits for, and where that stands
 pq after <task> T        set it, for a task still in queue/ - replacing any it had
 pq after <task> --clear  drop it
+pq submit <manifest>     queue a planning session's whole series, in order, from its manifest (what `/queue` runs); asks nothing
 pq release <task>        let a held task go - one whose plan says `Hold: <reason>` - and say what it still waits for
 pq ls [--all] [--json]   every task, its state, what it is waiting on, and what it has cost
 pq tick [--dry-run]      free finished slots, then fill them from the queue
@@ -210,6 +211,33 @@ pq evidence [task]       publish a task's screenshots to the pq-evidence branch;
 ```
 
 The fourteen-digit prefix on a task directory is a UTC timestamp and nothing else, and a task's directory is renamed as it moves between states, so commands take the task's slug, or any unique prefix of it.
+
+#### Planning in the desktop app
+
+A planning session in the desktop app's Code tab writes its series' plan files and a manifest, and `/queue` runs `pq submit <manifest>`.
+It is for that skill, not for typing: it asks nothing, needs no terminal, and prints what it queued, or every error it found, for the session to read.
+
+```json
+{
+  "title": "Account takeover containment",
+  "after": "/Users/tom/.claude/plans/an-earlier-plan.md",
+  "queue": ["/Users/tom/.claude/plans/sec-1-first.md", "/Users/tom/.claude/plans/sec-2-second.md"],
+  "notes": ["/Users/tom/.claude/plans/sec-runbook.md"]
+}
+```
+
+`queue` is the line, in order, each entry building on the one before it exactly as the wizard's "build on which?" would decide: a stack in the same repo, a wait for merge across repos or after a design task.
+`after` is optional: the source plan of an existing task whose pull request has not settled and that nothing builds on yet, which the first entry builds on.
+It is read only while nothing from the series has been queued.
+`notes` are runbooks and the like: never queued, and hidden from `pq add`'s picker, like every `queue` path.
+A single-pull-request plan is a manifest of one.
+
+Each entry's own lines say the rest: `Review:`, `Model:` and `Effort:` are required, `Budget:`, `Kind: design`, `Design file:` and `Hold:` as for `pq add`, and `Repo: <absolute path of its main checkout>` for a plan in another repository (otherwise the repo `pq submit` runs in).
+Every problem is found before anything is queued, and any one queues nothing.
+
+The series is identified by the manifest's path, and `$PQ_HOME/series/<id>/queued` remembers what was queued from it.
+Submitting the same manifest with entries appended queues only the new ones, the first on the last earlier task still around; an entry already added by `pq add` is adopted, not queued twice; and one removed with `pq rm` is not queued again.
+The tasks land in `new/` as `pq add` would leave them, and the next tick names and dispatches them.
 
 #### Picking a plan
 
