@@ -196,10 +196,11 @@ Branch *lookups* are keyed on the repo as well as the name, but a task's slug is
 
 ```
 pq add                   pick a plan not yet added and add it; asks model, effort, what to build on and, for a design plan, the design file;
-                         reads the plan's Kind:, Review: and Budget: lines - the next tick names it
+                         reads the plan's Kind:, Review:, Budget:, Model:, Effort: and Hold: lines - the next tick names it
 pq after <task>          what a task builds on or waits for, and where that stands
 pq after <task> T        set it, for a task still in queue/ - replacing any it had
 pq after <task> --clear  drop it
+pq release <task>        let a held task go - one whose plan says `Hold: <reason>` - and say what it still waits for
 pq ls [--all] [--json]   every task, its state, what it is waiting on, and what it has cost
 pq tick [--dry-run]      free finished slots, then fill them from the queue
 pq run                   tick every two minutes until you stop it
@@ -346,6 +347,13 @@ So a series with screens now starts with a design pull request, and the design i
 The planning session writes that first plan with `Kind: design` and `Review: visual` on their own lines (`AGENTS.md` asks for both), and still draws the artifact during the interview and cites it in every plan of the series, as above.
 `pq add` reads `Kind: design` by pattern, the way it reads `Review:`, into the header as `kind: design`, and asks nothing more; any other kind, or none, writes no `kind:` line at all.
 A design plan that names no tier is `review: visual` rather than deep, and the add says where that came from.
+
+A plan also says which model and effort its planner suggests, on lines of their own: `Model: sonnet | opus | fable` and `Effort: low | medium | high | xhigh | max`.
+`pq add` reads them by pattern and starts each wizard question on them (then on `PQ_DEFAULT_MODEL` and `PQ_DEFAULT_EFFORT`), so Enter takes the suggestion; any other value is no suggestion.
+A `Hold: <reason>` line says the plan must wait for something outside pq, such as a deploy.
+`pq add` writes the reason to the task's `hold` file, fill skips the task, `pq ls` reads `held: <reason>` (counted into "needs you" once its dependency is met and the hold is all that stops it) and `--json` carries `hold`.
+`pq release <task>` drops the hold, and says what the task still waits for, if anything.
+It refuses a task that is not held or has already started.
 
 Its contract replaces the design-fidelity section with one for building the design.
 It asks for every artboard and every state the design shows - empty, loading, error, hover, each variant - built as the app's real components, reusing the ones it already has, each with a preview: in supercast a ViewComponent with its preview under `spec/components/previews`, browsed in Lookbook.

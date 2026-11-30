@@ -24,6 +24,7 @@
 #   pq after <task>      what a task builds on or waits for, and where that stands
 #   pq after <task> T    set it, for a task already in the queue - replacing any
 #   pq after <task> --clear   drop it
+#   pq release <task>    let a held task go - one whose plan says `Hold: <reason>`
 #   pq ls                every task, its state, what it is waiting on, and what it has cost
 #   pq ls --all           also show archive/ - settled history pq no longer walks
 #   pq rm <task>         drop a task (never touches a worktree or a branch)
@@ -121,6 +122,8 @@
 #                      `kind: design` likewise, only for a design plan - see plan_kind;
 #                      `branch:`, `intent:` and `security:` are absent until it is named)
 #          after       its dependency, one line, TSV  label <TAB> repo <TAB> branch
+#          hold        the reason, one line, from the plan's `Hold: <reason>` - see plan_hold;
+#                      fill skips the task until `pq release` removes it
 #          after.new   only in new/: a dependency that had no name yet when it was added,
 #                      by its task stamp - see "naming"
 #          state.env   KEY=VALUE runtime facts, written as dispatch progresses
@@ -1632,6 +1635,27 @@ plan_kind() {                           # plan_file -> design, or nothing
 plan_budget() {                         # plan_file -> a whole number, or nothing
   plan_line "$1" budget | awk 'match($0, /[0-9][0-9,]*/) { v = substr($0, RSTART, RLENGTH); gsub(/,/, "", v); print v + 0; exit }'
 }
+# What the planner suggests for how the task runs, on lines of their own the same
+# way (see AGENTS.md); the wizard starts on them, so Enter takes the suggestion.
+#
+#   Model: sonnet | opus | fable
+#   Effort: low | medium | high | xhigh | max
+#
+# A value that is not one of those is no suggestion.
+plan_model() {                          # plan_file -> sonnet | opus | fable, or nothing
+  plan_line "$1" model | awk '{ v = tolower($1); sub(/[^a-z].*/, "", v) }
+                                v == "sonnet" || v == "opus" || v == "fable" { print v; exit }'
+}
+plan_effort() {                         # plan_file -> low .. max, or nothing
+  plan_line "$1" effort | awk '{ v = tolower($1); sub(/[^a-z].*/, "", v) }
+                                 v == "low" || v == "medium" || v == "high" || v == "xhigh" || v == "max" { print v; exit }'
+}
+# `Hold: <reason>` says the plan must not start until something outside pq has
+# happened - a deploy, a bake check. The first such line with a reason wins; pq
+# release lets it go. Ordering is never a reason: a series already stacks in order.
+plan_hold() {                           # plan_file -> the reason, or nothing
+  plan_line "$1" hold | awk 'NF { print; exit }'
+}
 # The value of every `<Key>:` line outside a code fence, in order, emphasis and
 # list markers stripped, the key matched without regard to case. Every one, so a
 # prose line that happens to open with the key does not hide the real one after it.
@@ -1711,6 +1735,7 @@ task_stage() {                          # plan repo model effort design_paths af
   # rather than deep.
   local kind_hdr; kind_hdr=$(plan_kind "$plan")
   [ "$kind_hdr" = design ] && [ -z "$review_hdr" ] && review_hdr=visual
+  local hold_why; hold_why=$(plan_hold "$plan")
 
   # The design set, resolved: every path exists, no two share a basename (they
   # land in one design/ directory), and the header carries the basenames joined
@@ -1811,6 +1836,9 @@ task_stage() {                          # plan repo model effort design_paths af
   # half-formed state this staging dance exists to rule out.
   if [ -n "$after_lines" ]; then printf '%s' "$after_lines" > "$stage/after" || { rm -rf "$stage"; err "could not write the task's after"; return 1; }; fi
   if [ -n "$after_new" ]; then printf '%s' "$after_new" > "$stage/after.new" || { rm -rf "$stage"; err "could not write the task's after.new"; return 1; }; fi
+  # A hold is intent edited before dispatch, like `after`: a file, so it is
+  # neither plan.md nor state.env, and `pq release` is the one thing that drops it.
+  if [ -n "$hold_why" ]; then printf '%s\n' "$hold_why" > "$stage/hold" || { rm -rf "$stage"; err "could not write the task's hold"; return 1; }; fi
   # The design files too, and for the same reason: the header names them, so a
   # task must never land with a `design:` line and an empty design/.
   if [ -n "$design_files" ]; then
@@ -1825,7 +1853,7 @@ task_stage() {                          # plan repo model effort design_paths af
 }
 
 # The questions that shape how a task runs, asked once pick_plan has chosen a
-# plan. `model`, `effort`, `after_vals` and the `design_*` variables are
+# plan. `plan`, `model`, `effort`, `after_vals` and the `design_*` variables are
 # cmd_add's own locals, reached the same way pick_after reaches `after_vals`,
 # through bash's dynamic scope - so this function must never declare any of them
 # `local`. The `${x:-}` defaults are for the tests' wrappers, which declare only
@@ -1837,8 +1865,12 @@ add_wizard() {
   # Which model and how hard it thinks. The three models are the ones worth
   # choosing between for a queued task, and the effort levels are the ones
   # `claude --effort` takes; each starts on its default, so Enter takes it.
-  model=$(ui_choose --header "which model?" --selected "$PQ_DEFAULT_MODEL" sonnet opus fable) || die "cancelled"
-  effort=$(ui_choose --header "what effort?" --selected "$PQ_DEFAULT_EFFORT" low medium high xhigh max) || die "cancelled"
+  # The plan's own suggestion (plan_model, plan_effort) comes first, then the
+  # defaults; `plan` is cmd_add's, reached by dynamic scope.
+  local suggested_model suggested_effort
+  suggested_model=$(plan_model "${plan:-}"); suggested_effort=$(plan_effort "${plan:-}")
+  model=$(ui_choose --header "which model?" --selected "${suggested_model:-$PQ_DEFAULT_MODEL}" sonnet opus fable) || die "cancelled"
+  effort=$(ui_choose --header "what effort?" --selected "${suggested_effort:-$PQ_DEFAULT_EFFORT}" low medium high xhigh max) || die "cancelled"
   # A plan that reads as built from a design, with no design file found, is the
   # one input the implementer cannot do without - so it is asked for once, here,
   # where the person who has the file is at the keyboard. Esc goes without,
@@ -1934,6 +1966,7 @@ cmd_add() {
     warn "review: the plan names no Review: tier - its pull request will be labelled for a deep review"
   fi
   [ -n "$dep_say" ] && msg "$dep_say"
+  [ -f "$dir/hold" ] && msg "hold:   $(cat "$dir/hold") - it waits until you run: pq release $(slug_of "$dir")"
   msg "added:  new/$(basename "$dir")  ($model, effort $effort) - the next tick names it and queues it"
   repo_base_reset
 }
@@ -3161,12 +3194,14 @@ agent_cell() {                          # task_dir state
       return
       ;;
     queue)
-      [ -f "$d/after" ] || { printf -- '-'; return; }
       local verdict detail lbl cnt
       IFS=$'\t' read -r verdict detail <<<"$(after_state "$d")"
       case "$verdict" in
-        # Eligible, and building on it once a slot frees: nothing to wait on.
-        met|stack\ *) printf -- '-' ;;
+        # Eligible, and building on it once a slot frees: nothing to wait on -
+        # unless it is held, when the hold is the one thing stopping it.
+        met|stack\ *)
+          if [ -f "$d/hold" ]; then printf 'held: %s' "$(cell "$(head -n1 "$d/hold")" "$PQ_LABEL_MAX")"
+          else printf -- '-'; fi ;;
         on\ *) printf 'on %s' "$(cell "${verdict#on }" "$PQ_LABEL_MAX")" ;;
         waiting\ *)
           lbl=${verdict#waiting }; cnt=${lbl##* }; lbl=${lbl% *}
@@ -3355,7 +3390,7 @@ cmd_ls() {
     agent=$(agent_cell "$d" "$st")
     case "$agent" in
       permission|gone|exited|blocked|unknown|quiet|unsent|error|failed) needs=$((needs + 1)) ;;
-      dead\ *|stalled\ *|held\ *)                     needs=$((needs + 1)) ;;
+      dead\ *|stalled\ *|held\ *|held:\ *)           needs=$((needs + 1)) ;;
       naming\ failed|blocker\ gone)                   needs=$((needs + 1)) ;;
       review\ lapsed|ci\ failed|conflict|new\ review)  needs=$((needs + 1)) ;;
       restack|parent\ closed)                         needs=$((needs + 1)) ;;
@@ -3389,6 +3424,7 @@ cmd_ls() {
     esac
     if [ "$as_json" = 1 ]; then
       case "$(after_state "$d")" in met$'\t'*|stack\ *) blocked=false ;; *) blocked=true ;; esac
+      [ -f "$d/hold" ] && blocked=true
       local merged closed reaped held
       merged=$(st "$d" PQ_MERGED); closed=$(st "$d" PQ_CLOSED)
       reaped=$(st "$d" PQ_REAPED); held=$(st "$d" PQ_REAP_HELD)
@@ -3398,7 +3434,7 @@ cmd_ls() {
         --arg agent "$agent" --arg pr "${num:-}" --arg prstate "${prstate:-}" \
         --arg draft "$draft" --arg stamp "$(stamp_of "$d")" \
         --arg merged "$merged" --arg closed "$closed" \
-        --arg reaped "$reaped" --arg held "$held" \
+        --arg reaped "$reaped" --arg held "$held" --arg hold "$(head -n1 "$d/hold" 2>/dev/null)" \
         --arg review "$(st "$d" PQ_REVIEW)" --arg review_result "$(review_result "$d")" \
         --arg security "$(st "$d" PQ_SECURITY)" --arg security_result "$(st "$d" PQ_SECURITY_RESULT)" \
         --arg visual "$(st "$d" PQ_VISUAL)" --arg visual_result "$(st "$d" PQ_VISUAL_RESULT)" \
@@ -3422,7 +3458,7 @@ cmd_ls() {
           after: $after, blocked: $blocked, holding_slot: $holding_slot,
           stack_parent: ($stack_parent|str), stack: ($stack|num), restack: ($restack|str),
           merged: ($merged|str), closed: ($closed|str),
-          reaped: ($reaped|str), held: ($held|str),
+          reaped: ($reaped|str), held: ($held|str), hold: ($hold|str),
           review: ($review|str), review_result: ($review_result|str),
           security: ($security|str), security_result: ($security_result|str),
           visual: ($visual|str), visual_result: ($visual_result|str),
@@ -3624,6 +3660,46 @@ cmd_after() {
   release_lock
   rm -f "$PR_CACHE" "$PR_ANS"
   repo_base_reset
+}
+
+# `pq release <task>` lets a held task go: it drops the `hold` file a plan's
+# `Hold: <reason>` line wrote (see plan_hold), and says what the task now waits
+# for, if anything - a hold is one gate, and a dependency is another. Under the
+# lock, with the task found again, so a tick cannot claim it between the check
+# and the removal. Only what has not started can be held, so a task that has
+# left queue/ and new/ is refused, as is one with no hold.
+cmd_release() {
+  local d; d=$(find_task "${1:-}") || exit 1
+  [ $# -eq 1 ] || die "usage: pq release <task>"
+  local slug st; slug=$(slug_of "$d"); st=$(state_of "$d")
+  case "$st" in
+    new|queue) ;;
+    *) die "$slug is $st - a hold only gates what has not started" ;;
+  esac
+  [ -f "$d/hold" ] || die "$slug is not held"
+  task_locked "$d" >/dev/null || exit 1
+  # The lock may have waited out a tick that changed the task, and task_locked
+  # has checked it did not move; the file can still have gone.
+  [ -f "$d/hold" ] || { release_lock; die "$slug is not held"; }
+  rm -f "$d/hold"
+  local what=""
+  if [ "$st" = new ]; then
+    what="it is still to be named, and then queued"
+  else
+    local verdict
+    IFS=$'\t' read -r verdict _ <<<"$(after_state "$d")"
+    case "$verdict" in
+      met|stack\ *) what="" ;;
+      on\ *)      what="it still waits for ${verdict#on } to be marked ready" ;;
+      waiting\ *) what="it still waits on ${verdict#waiting }" ; what=${what% *} ;;
+      *)           what="it still has a blocker: pq after $slug" ;;
+    esac
+  fi
+  release_lock
+  rm -f "$PR_CACHE" "$PR_ANS"
+  repo_base_reset
+  if [ -n "$what" ]; then msg "released $slug - $what"
+  else msg "released $slug - the next tick starts it once a slot is free"; fi
 }
 
 # Drops pq's record and nothing else. A dispatched task has a worktree, a branch
@@ -7719,6 +7795,9 @@ tick_body() {                           # cap dry
     d=${d%/}
     v=""
     [ -f "$d/after" ] && v=$(after_check "$d")
+    # A held task is waiting too, once its dependency (if any) is met: the
+    # hold is then the one thing stopping it, and fill skips it on that word.
+    if [ -f "$d/hold" ]; then case "${v:-met}" in met|stack\ *) v=held ;; esac; fi
     [ -n "$v" ] && printf '%s\t%s\n' "$d" "$v" >> "$afterpass"
   done
   # Eligible is not waiting: `stack` is a task that builds on a pull request
@@ -7753,6 +7832,9 @@ tick_body() {                           # cap dry
       verdict=$(awk -F'\t' -v d="$d" '$1 == d { print $2; exit }' "$afterpass")
       case "${verdict:-met}" in
         met|stack\ *) ;;
+        held)
+          [ "$dry" = 1 ] && msg "would skip $slug - held: $(head -n1 "$d/hold") (pq release $slug)"
+          continue ;;
         on\ *)
           [ "$dry" = 1 ] && msg "would skip $slug - waiting for ${verdict#on } to be marked ready"
           continue ;;
@@ -7920,13 +8002,14 @@ main() {
   case "${1:-}" in
     add)        shift; cmd_add "$@" ;;
     after)      shift; cmd_after "$@" ;;
+    release)    shift; cmd_release "$@" ;;
     tick)       shift; cmd_tick "$@" ;;
     run)        shift; cmd_run "$@" ;;
     cap)        shift; cmd_cap "$@" ;;
     ls)         shift; cmd_ls "$@" ;;
     rm)         shift; cmd_rm "$@" ;;
     evidence)   shift; cmd_evidence "$@" ;;
-    *) die "usage: pq {add | after <task> [<task|branch> | --clear] | ls [--all] [--json] | tick [--dry-run] | run | cap [N] | rm <task> | evidence [task]}" ;;
+    *) die "usage: pq {add | after <task> [<task|branch> | --clear] | release <task> | ls [--all] [--json] | tick [--dry-run] | run | cap [N] | rm <task> | evidence [task]}" ;;
   esac
 }
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; fi
