@@ -223,6 +223,50 @@ has "$rows" "$OTHER" "an unrelated plan stays"
 has "$rows" "$Q2" "a plan in no manifest stays"
 eq "$(added_plans | grep -c "$N")" 0 "added_plans stays on real tasks"
 
+echo "== review findings ==" >&2
+# A settled last ledger task: the appended entry starts from the default branch.
+reset
+A=$(mkplan r-a); B=$(mkplan r-b); C=$(mkplan r-c)
+M=$(mkmanifest r1 "$A" "$B"); submit "$M" >/dev/null
+mkdir -p "$PQ_HOME/archive"; mv "$(task_of "$B")" "$PQ_HOME/archive/"
+M=$(mkmanifest r1 "$A" "$B" "$C"); out=$(submit "$M"); rc=$?
+eq "$rc" 0 "appending after a settled task submits"
+[ ! -f "$(task_of "$C")/after.new" ] && [ ! -f "$(task_of "$C")/after" ] && ok || bad "an entry after a settled task builds on nothing"
+# A fork is refused: something already builds on the last ledger task.
+reset
+A=$(mkplan f-a); B=$(mkplan f-b); C=$(mkplan f-c); T=$(mkplan f-t)
+M=$(mkmanifest r2 "$A" "$B"); submit "$M" >/dev/null
+task_stage "$T" "$REPO" sonnet medium "" "$(stamp_of "$(task_of "$B")")" >/dev/null
+M=$(mkmanifest r2 "$A" "$B" "$C"); out=$(submit "$M"); rc=$?
+eq "$rc" 1 "a fork is refused"; has "$out" "already has a task built on it" "says why"
+eq "$(task_of "$C" || true)" "" "nothing queued"
+# An adopted entry joins the line, and its pruned plan file does not matter.
+reset
+A=$(mkplan j-a); B=$(mkplan j-b)
+task_stage "$B" "$REPO" sonnet medium "" "" >/dev/null; rm -f "$B"
+M=$(mkmanifest r3 "$A" "$B"); out=$(submit "$M"); rc=$?
+eq "$rc" 0 "an adopted entry with a pruned file submits"
+has "$out" "now builds on its predecessor" "says it chained it"
+eq "$(cat "$(task_of "$B")/after.new")" "$(stamp_of "$(task_of "$A")")" "the adopted task builds on the entry before it"
+# A new entry in the middle is refused.
+reset
+A=$(mkplan o-a); B=$(mkplan o-b); X=$(mkplan o-x)
+M=$(mkmanifest r4 "$A" "$B"); submit "$M" >/dev/null
+M=$(mkmanifest r4 "$A" "$X" "$B"); out=$(submit "$M"); rc=$?
+eq "$rc" 1 "a new entry before a queued one is refused"; has "$out" "new entries go at the end" "says why"
+# A failing notes path fails every time.
+reset
+G=$(mkplan n-g)
+M=$(mkmanifest r5 --notes "$TEST_PLANS/n-missing.md" "$G")
+submit "$M" >/dev/null; out=$(submit "$M"); rc=$?
+eq "$rc" 1 "the same bad notes path fails the second time too"
+# Repo: with a trailing slash is the same checkout.
+reset
+G=$(mkplan s-g "\nRepo: $REPO2/\n")
+out=$(submit "$(mkmanifest r6 "$G")"); rc=$?
+eq "$rc" 0 "a Repo: with a trailing slash submits"
+eq "$(hdr "$(task_of "$G")/plan.md" repo)" "$REPO2" "and is queued against the normalised path"
+
 echo "== the tick lock ==" >&2
 reset
 L=$(mkplan lock1)

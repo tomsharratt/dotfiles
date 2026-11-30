@@ -2015,7 +2015,7 @@ series_id() { printf '%s' "$1" | shasum -a 256 | cut -c1-16; }
 # Every queue and notes path of every series record, one per line.
 series_paths() {
   local f
-  for f in "$PQ_HOME"/series/*/manifest.json; do
+  for f in "$PQ_HOME"/series/*/manifest.last; do
     [ -f "$f" ] && jq -r '((.queue // []) + (.notes // []))[] | strings' "$f" 2>/dev/null
   done
   return 0
@@ -2048,6 +2048,46 @@ task_by_source() {                      # plan_file -> task_dir
   [ -n "$found" ] && printf '%s' "$found"
 }
 
+# The repo an entry will be queued against: its `Repo:` line normalised, or the
+# repo submit runs in. A trailing slash, a symlink or `..` is the same checkout.
+submit_repo() {                         # plan cwd_repo
+  local r; r=$(plan_repo "$1")
+  if [ -n "$r" ]; then
+    r=$(design_expand "$r")
+    r=$( (cd "$r" 2>/dev/null && pwd -P) || printf '%s' "$r")
+  else r=$2; fi
+  printf '%s' "$r"
+}
+
+# Can a task still be built on: not started, running, or in review. One that has
+# settled (archived, or done with its pull request merged or closed) cannot.
+task_open() {                           # task_dir
+  case "$(state_of "$1")" in
+    new|queue|running) return 0 ;;
+    done) reap_watching "$1" ;;
+    *) return 1 ;;
+  esac
+}
+
+# An adopted task is part of the line: while it has not started and builds on
+# nothing, it is given the entry before it, as `pq after` would. Says what it did,
+# or that it does not build on its predecessor.
+adopt_chain() {                         # task_dir dep_stamp -> text for the output line
+  local d=$1 dep=$2 b
+  [ -n "$dep" ] || return 0
+  if [ -s "$d/after" ] || [ -s "$d/after.new" ]; then
+    printf ' - it already builds on something else, so not on its predecessor'; return 0
+  fi
+  case "$(state_of "$d")" in
+    new) printf '%s\n' "$dep" > "$d/after.new"; printf ' - now builds on its predecessor' ;;
+    queue)
+      b=$(task_by_stamp "$dep") && [ "$(state_of "$b")" != new ] || { printf ' - does not build on its predecessor, which is not named yet'; return 0; }
+      after_add "$(slug_of "$b")" "$(hdr "$b/plan.md" repo)" "$(hdr "$b/plan.md" branch)" "$(task_kind "$b")"
+      printf ' - now builds on its predecessor' ;;
+    *) printf ' - already started, so it does not build on its predecessor' ;;
+  esac
+}
+
 cmd_submit() {
   [ $# -eq 1 ] || die "usage: pq submit <manifest>"
   local manifest=$1
@@ -2059,11 +2099,12 @@ cmd_submit() {
   local sdir errs="" e
   sdir="$PQ_HOME/series/$(series_id "$manifest")"
   local ledger="$sdir/queued" prev_notes=""
+  # manifest.json is the last manifest that passed, which is what "new" notes
+  # are measured against; manifest.last is the last that parsed, passed or not,
+  # so the picker hides what even a failed submit names.
   [ -f "$sdir/manifest.json" ] && prev_notes=$(jq -r '(.notes // [])[] | strings' "$sdir/manifest.json" 2>/dev/null)
-  # Kept as submitted, valid or not, so the picker hides what it names; but
-  # only when it parses, or a good copy would be replaced by garbage.
   if jq -e . "$manifest" >/dev/null 2>&1; then
-    mkdir -p "$sdir" && cp "$manifest" "$sdir/manifest.json"
+    mkdir -p "$sdir" && cp "$manifest" "$sdir/manifest.last"
   fi
   e=$(jq -r '
     if type != "object" then "the manifest is not a JSON object"
@@ -2086,10 +2127,18 @@ cmd_submit() {
 
   # What is queued already, as source<TAB>stamp rows; the entries still to do.
   touch "$ledger" 2>/dev/null || { mkdir -p "$sdir" && touch "$ledger"; }
-  local todo="" p cwd_repo repo
+  # `fresh` is the entries with no task at all; one already added by `pq add`
+  # is adopted, so its plan file is not needed and not checked.
+  local todo="" fresh="" p cwd_repo repo seen_todo=0
   while IFS= read -r p; do
     [ -n "$p" ] || continue
-    awk -F'\t' -v p="$p" '$1 == p { f = 1 } END { exit !f }' "$ledger" || todo="$todo$p"$'\n'
+    if awk -F'\t' -v p="$p" '$1 == p { f = 1 } END { exit !f }' "$ledger"; then
+      # A new entry in the middle would be stacked after the last ledger one.
+      [ "$seen_todo" = 1 ] && errs="$errs$p: queued before, but it follows a new entry in the manifest - new entries go at the end"$'\n'
+      continue
+    fi
+    seen_todo=1; todo="$todo$p"$'\n'
+    task_by_source "$p" >/dev/null || fresh="$fresh$p"$'\n'
   done <<<"$entries"
   cwd_repo=$(main_checkout "$PWD")
 
@@ -2101,9 +2150,8 @@ cmd_submit() {
     [ -n "$(plan_review "$p")" ] || errs="$errs$p: add a line 'Review: deep', 'Review: skim' or 'Review: visual'"$'\n'
     [ -n "$(plan_model "$p")" ] || errs="$errs$p: add a line 'Model: sonnet', 'Model: opus' or 'Model: fable'"$'\n'
     [ -n "$(plan_effort "$p")" ] || errs="$errs$p: add a line 'Effort: low', 'medium', 'high', 'xhigh' or 'max'"$'\n'
-    repo=$(plan_repo "$p")
+    repo=$(submit_repo "$p" "")
     if [ -n "$repo" ]; then
-      repo=$(design_expand "$repo")
       [ "$(main_checkout "$repo")" = "$repo" ] \
         || errs="$errs$p: the 'Repo:' line must name the main checkout of a git repository, not '$repo'"$'\n'
     elif [ -z "$cwd_repo" ]; then
@@ -2112,36 +2160,40 @@ cmd_submit() {
     if design_hinted "$p" && [ -z "$(design_mentions "$p" 2>/dev/null)" ]; then
       errs="$errs$p: it is built from a design but cites no design file that exists - add a line 'Design file: /absolute/path.dc.html'"$'\n'
     fi
-  done <<<"$todo"
+  done <<<"$fresh"
   while IFS= read -r p; do
     [ -n "$p" ] || continue
     grep -qFx -- "$p" <<<"$prev_notes" && continue
     [ -f "$p" ] || errs="$errs$p: a notes file that does not exist"$'\n'
   done <<<"$notes"
 
-  # The first entry's dependency while the ledger is empty: `after`.
-  local first_dep="" after_task
-  if [ -n "$todo" ] && [ ! -s "$ledger" ] && [ -n "$after_plan" ]; then
-    after_task=$(task_by_source "$after_plan") || after_task=""
-    if [ -z "$after_task" ]; then
-      errs="${errs}after: no pq task was added from $after_plan"$'\n'
-    else
-      local ast; ast=$(state_of "$after_task")
-      case "$ast" in
-        new|queue|running) ;;
-        done) reap_watching "$after_task" || errs="${errs}after: $(slug_of "$after_task") has settled - nothing builds on it"$'\n' ;;
-        *) errs="${errs}after: $(slug_of "$after_task") has settled - nothing builds on it"$'\n' ;;
-      esac
-      local arepo; arepo=$(hdr "$after_task/plan.md" repo)
-      first_dep=$(stamp_of "$after_task")
-      # A stack is a single line: refuse one something already builds on, as
-      # the picker does (same repo only; elsewhere it is a wait for a merge).
-      local first_repo; first_repo=$(plan_repo "$(sed -n 1p <<<"$todo")")
-      first_repo=${first_repo:+$(design_expand "$first_repo")}; first_repo=${first_repo:-$cwd_repo}
-      if [ "$arepo" = "$first_repo" ] \
-         && built_on_by "$(built_on)" "$arepo" "$(hdr "$after_task/plan.md" branch)" "$first_dep" >/dev/null; then
-        errs="${errs}after: $(slug_of "$after_task") already has a task built on it"$'\n'
+  # The first new entry's dependency: `after` while the ledger is empty, else
+  # the newest earlier ledger entry whose task still exists - unless that has
+  # settled, when the entry starts from the default branch.
+  local first_dep="" after_task="" dtask="" first_repo="" st
+  if [ -n "$todo" ]; then
+    p=$(sed -n 1p <<<"$todo")
+    if dtask=$(task_by_source "$p"); then first_repo=$(hdr "$dtask/plan.md" repo); else first_repo=$(submit_repo "$p" "$cwd_repo"); fi
+    if [ ! -s "$ledger" ]; then
+      if [ -n "$after_plan" ]; then
+        after_task=$(task_by_source "$after_plan") || after_task=""
+        if [ -z "$after_task" ]; then
+          errs="${errs}after: no pq task was added from $after_plan"$'\n'
+        elif ! task_open "$after_task"; then
+          errs="${errs}after: $(slug_of "$after_task") has settled - nothing builds on it"$'\n'
+        else first_dep=$(stamp_of "$after_task"); fi
       fi
+    else
+      while IFS=$'\t' read -r _ st; do
+        [ -n "$st" ] && after_task=$(task_by_stamp "$st") && { task_open "$after_task" && first_dep=$st; break; }
+      done <<<"$(awk '{ a[NR] = $0 } END { for (i = NR; i >= 1; i--) print a[i] }' "$ledger")"
+      [ -n "$first_dep" ] || after_task=""
+    fi
+    # A stack is a single line: refuse one something already builds on, as the
+    # picker does (same repo only; elsewhere it is a wait for a merge).
+    if [ -n "$first_dep" ] && [ "$(hdr "$after_task/plan.md" repo)" = "$first_repo" ] \
+       && built_on_by "$(built_on)" "$first_repo" "$(hdr "$after_task/plan.md" branch)" "$first_dep" >/dev/null; then
+      errs="${errs}$p: $(slug_of "$after_task") already has a task built on it"$'\n'
     fi
   fi
 
@@ -2150,29 +2202,21 @@ cmd_submit() {
     printf 'pq: not queued - fix these and submit again:\n%s' "$errs"
     exit 1
   fi
+  cp "$manifest" "$sdir/manifest.json"
   if [ -z "$todo" ]; then
     release_lock; printf 'nothing new to queue\n'; return 0
-  fi
-
-  # The first new entry builds on the newest earlier ledger entry whose task
-  # still exists, when `after` does not decide it.
-  if [ -z "$first_dep" ] && [ -s "$ledger" ]; then
-    local st
-    while IFS=$'\t' read -r _ st; do
-      [ -n "$st" ] && task_by_stamp "$st" >/dev/null && { first_dep=$st; break; }
-    done <<<"$(awk '{ a[NR] = $0 } END { for (i = NR; i >= 1; i--) print a[i] }' "$ledger")"
   fi
 
   local dep=$first_dep dir stamp model effort say lines="" failed="" errf
   errf=$(mktemp)
   while IFS= read -r p; do
     [ -n "$p" ] || continue
-    repo=$(plan_repo "$p"); repo=${repo:+$(design_expand "$repo")}; repo=${repo:-$cwd_repo}
+    repo=$(submit_repo "$p" "$cwd_repo")
     if dir=$(task_by_source "$p"); then
-      lines="${lines}adopted  $p  already added as $(slug_of "$dir")"$'\n'
+      lines="${lines}adopted  $p  already added as $(slug_of "$dir")$(adopt_chain "$dir" "$dep")"$'\n'
     else
       model=$(plan_model "$p"); effort=$(plan_effort "$p")
-      if ! dir=$(task_stage "$p" "$repo" "$model" "$effort" "" "$dep" 2>"$errf"); then
+      if ! dir=$(NO_COLOR=1 task_stage "$p" "$repo" "$model" "$effort" "" "$dep" 2>"$errf"); then
         failed="$p: $(sed 's/^pq: //' "$errf" | tr '\n' ' ')"
         break
       fi
@@ -8232,7 +8276,7 @@ main() {
     after)      shift; cmd_after "$@" ;;
     release)    shift; cmd_release "$@" ;;
     submit)     shift; cmd_submit "$@" ;;
-    tick)      shift; cmd_tick "$@" ;;
+    tick)       shift; cmd_tick "$@" ;;
     run)        shift; cmd_run "$@" ;;
     cap)        shift; cmd_cap "$@" ;;
     ls)         shift; cmd_ls "$@" ;;
