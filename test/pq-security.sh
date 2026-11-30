@@ -411,6 +411,7 @@ has "$(cat "$GH_LOG")" "pr comment 42 --body-file" "pq posted it on the pull req
 body=$(cat "$STUBBIN/.comment-body" 2>/dev/null)
 has "$body" "_An independent \`/security-review\` of this pull request, run by pq because its plan asked for one._" "led by a line saying what it is"
 has "$body" "# Vuln 1: SQL injection: \`app/notes.rb:12\`" "then the report, whole"
+has "$body" "<!-- pq:agent -->" "ending in the marker, so the watch never mistakes it for a person"
 eq "$(st "$G" PQ_REVIEW)" "prompted" "and the follow-up went on the tick the security review finished"
 eq "$(prompts)" "1" "once"
 P=$(prompt_text)

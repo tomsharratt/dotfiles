@@ -290,7 +290,10 @@ has "$P" "git fetch origin master, then git rebase origin/master" "a fork point 
 eq "$(st "$K2" PQ_STACK_FORK)" "belowsha2" "and the fork point still moves to where the layer will sit"
 git -C "$REPO" remote remove origin; rm -rf "$ORIGIN"
 
-echo "== a person's review feedback after ready, and only that ==" >&2
+MARK='<!-- pq:agent -->'
+iso() { date -u -r "$(( $(epoch_of "$1") + $2 ))" '+%Y-%m-%dT%H:%M:%SZ'; }
+
+echo "== a person's review feedback, and only that: Tom's unmarked comments count, the agents' marked ones do not ==" >&2
 reset_caches; reset_logs
 F=$(mk_ready 13 feedback w4:p1)
 set_panes "$(printf 'w4:p1\tclaude\tidle')"
@@ -299,28 +302,28 @@ watch_task "$F" 0 >/dev/null 2>&1
 eq "$(prompts)" "0" "nothing yet"
 S=$(st "$F" PQ_WATCH_SINCE)
 [ -n "$S" ] && ok || bad "the watch records when it began"
-after=$(date -u -r $(( $(epoch_of "$S") + 60 )) '+%Y-%m-%dT%H:%M:%SZ')
-later=$(date -u -r $(( $(epoch_of "$S") + 120 )) '+%Y-%m-%dT%H:%M:%SZ')
-before=2025-01-01T00:00:00Z
-jq -n --arg a "$after" --arg l "$later" --arg b "$before" '[
-  {id:1, user:{login:"tom", type:"User"}, in_reply_to_id:null, created_at:$b},
-  {id:2, user:{login:"tom", type:"User"}, in_reply_to_id:1,    created_at:$a},
-  {id:3, user:{login:"copilot[bot]", type:"Bot"}, in_reply_to_id:null, created_at:$a},
-  {id:4, user:{login:"alice", type:"User"}, in_reply_to_id:1, created_at:$l}]' > "$INLINE"
-jq -n --arg a "$after" '[
-  {id:5, user:{login:"github-actions[bot]", type:"Bot"}, created_at:$a},
-  {id:6, user:{login:"tom", type:"User"}, created_at:$a}]' > "$ISSUE"
+eq "$(st "$F" PQ_WATCH_MINE_SINCE)" "$S" "and when it first saw the task"
+after=$(iso "$S" 60); later=$(iso "$S" 120); before=2025-01-01T00:00:00Z
+jq -n --arg a "$after" --arg l "$later" --arg b "$before" --arg m "$MARK" '[
+  {id:1, user:{login:"tom", type:"User"}, in_reply_to_id:null, created_at:$b, body:"old"},
+  {id:2, user:{login:"tom", type:"User"}, in_reply_to_id:1,    created_at:$a, body:("Leaving this: why\n" + $m)},
+  {id:3, user:{login:"copilot[bot]", type:"Bot"}, in_reply_to_id:null, created_at:$a, body:"bot"},
+  {id:4, user:{login:"alice", type:"User"}, in_reply_to_id:1, created_at:$l, body:"alice"}]' > "$INLINE"
+jq -n --arg a "$after" --arg m "$MARK" '[
+  {id:5, user:{login:"github-actions[bot]", type:"Bot"}, created_at:$a, body:"bot"},
+  {id:6, user:{login:"tom", type:"User"}, created_at:$a, body:("Rebased\n" + $m)}]' > "$ISSUE"
 jq -n --arg a "$after" '[
   {id:7, user:{login:"tom", type:"User"}, state:"COMMENTED", body:"", submitted_at:$a},
   {id:8, user:{login:"bob", type:"User"}, state:"CHANGES_REQUESTED", body:"", submitted_at:$a}]' > "$REVIEWS"
 watch_task "$F" 0 >/dev/null 2>&1
 eq "$(prompts)" "1" "alice's reply and bob's requested changes are feedback"
 P=$(prompt_text)
-has "$P" "new review feedback on pull request #42 since it was marked ready, from alice, bob" \
-  "named by who left it - not the author's own replies, a bot, or the author's conversation comments"
+has "$P" "new review feedback on pull request #42, from alice, bob." "named by who left it - not the marked comments of the agent, a bot, or an empty review of the author"
 has "$P" "Leave none unanswered" "and every point answered"
-has "$P" "mark its thread resolved, or reply on its thread with your reasoning and leave it unresolved" \
-  "a fixed point's thread is resolved and a declined one left open, as the review tier reads them"
+has "$P" "answer on its thread, resolving the thread when you fixed it, or reply with your reasoning and leave it unresolved" "an inline comment is answered on its thread"
+has "$P" "one conversation comment that quotes it and says what you did and in which commit" "a conversation comment or a review gets one conversation comment"
+has "$P" "End every comment or reply you post on GitHub with $MARK on a line of its own" "every answer is marked"
+hasnt "$P" "'" "quote-free"
 case "$P" in "First run git pull --rebase --autostash origin tom/feedback: "*) ok ;; *) bad "after syncing first (got '$P')" ;; esac
 eq "$(st "$F" PQ_WATCH_SINCE)" "$later" "the watermark moves past what was handed over"
 eq "$(agent_cell "$F" "done")" "answering review" "pq ls"
@@ -330,11 +333,117 @@ eq "$(prompts)" "0" "the same feedback is not handed over twice"
 set_panes "$(printf 'w4:p1\tclaude\tidle')"
 watch_task "$F" 0 >/dev/null 2>&1
 eq "$(agent_cell "$F" "done")" "wrapping up" "its turn over, the ask is answered"
-last=$(date -u -r $(( $(epoch_of "$S") + 180 )) '+%Y-%m-%dT%H:%M:%SZ')
-jq -n --arg l "$last" '[{id:9, user:{login:"tom", type:"User"}, in_reply_to_id:null, created_at:$l}]' > "$INLINE"
-echo '[]' > "$ISSUE"; echo '[]' > "$REVIEWS"
-watch_task "$F" 0 >/dev/null 2>&1
-eq "$(prompts)" "1" "a new inline thread counts even from the author - that is you, reviewing"
+
+echo "== each kind of unmarked author comment is Tom's: thread, reply, conversation, review body ==" >&2
+n=0
+for kind in thread reply conversation review; do
+  n=$((n + 1)); reset_caches; reset_logs; no_feedback
+  K=$(mk_ready $((30 + n)) "kind$kind" "w4:p$((n + 1))")
+  set_panes "$(printf 'w4:p%s\tclaude\tidle' "$((n + 1))")"
+  view sha1 base1 MERGEABLE CLEAN "build:SUCCESS"
+  watch_task "$K" 0 >/dev/null 2>&1
+  at=$(iso "$(st "$K" PQ_WATCH_SINCE)" 30)
+  case "$kind" in
+    thread)       jq -n --arg a "$at" '[{id:1, user:{login:"tom",type:"User"}, in_reply_to_id:null, created_at:$a, body:"fix this"}]' > "$INLINE" ;;
+    reply)        jq -n --arg a "$at" '[{id:1, user:{login:"tom",type:"User"}, in_reply_to_id:99, created_at:$a, body:"no, do it"}]' > "$INLINE" ;;
+    conversation) jq -n --arg a "$at" '[{id:1, user:{login:"tom",type:"User"}, created_at:$a, body:"hm"}]' > "$ISSUE" ;;
+    review)       jq -n --arg a "$at" '[{id:1, user:{login:"tom",type:"User"}, state:"COMMENTED", body:"overall", submitted_at:$a}]' > "$REVIEWS" ;;
+  esac
+  watch_task "$K" 0 >/dev/null 2>&1
+  eq "$(prompts)" "1" "an unmarked $kind from the author reaches the agent"
+  eq "$(st "$K" PQ_WATCH_SINCE)" "$at" "$kind: and the watermark moves"
+  reset_logs; set_panes "$(printf 'w4:p%s\tclaude\tidle' "$((n + 1))")"
+  watch_task "$K" 0 >/dev/null 2>&1
+  watch_task "$K" 0 >/dev/null 2>&1
+  eq "$(prompts)" "0" "$kind: once"
+done
+no_feedback
+
+echo "== the code reviewer's own comments, posted unmarked inside its windows, are not Tom's ==" >&2
+reset_caches; reset_logs
+W=$(mk_ready 36 window w4:p6)
+set_panes "$(printf 'w4:p6\tclaude\tidle')"
+view sha1 base1 MERGEABLE CLEAN "build:SUCCESS"
+watch_task "$W" 0 >/dev/null 2>&1
+S=$(st "$W" PQ_WATCH_SINCE); s0=$(epoch_of "$S")
+# Two tries: the first ran S+10..S+40, the second launched S+100 and is still running.
+st_set "$W" PQ_REVIEW_WINDOWS "$((s0 + 10))-$((s0 + 40)),"; st_set "$W" PQ_REVIEW_AT "$((s0 + 100))"
+jq -n --arg a "$(iso "$S" 20)" --arg b "$(iso "$S" 110)" '[
+  {id:1, user:{login:"tom",type:"User"}, in_reply_to_id:null, created_at:$a, body:"reviewer try 1"},
+  {id:2, user:{login:"tom",type:"User"}, in_reply_to_id:null, created_at:$b, body:"reviewer try 2"}]' > "$INLINE"
+watch_task "$W" 0 >/dev/null 2>&1
+eq "$(prompts)" "0" "neither try's comments reach the agent"
+# The second try ends; Tom comments after it.
+printf 0 > "$W/review.rc"
+TZ=UTC touch -t "$(date -u -r $((s0 + 150)) '+%Y%m%d%H%M.%S')" "$W/review.rc"
+jq -n --arg a "$(iso "$S" 110)" --arg b "$(iso "$S" 200)" '[
+  {id:2, user:{login:"tom",type:"User"}, in_reply_to_id:null, created_at:$a, body:"reviewer try 2"},
+  {id:3, user:{login:"tom",type:"User"}, in_reply_to_id:null, created_at:$b, body:"tom"}]' > "$INLINE"
+watch_task "$W" 0 >/dev/null 2>&1
+eq "$(prompts)" "1" "once the reviewer has ended, an unmarked comment is Tom's"
+eq "$(st "$W" PQ_WATCH_SINCE)" "$(iso "$S" 200)" "and only that one"
+# reviewer_launch files the finished try away.
+st_set "$W" PQ_REVIEW_AT "$((s0 + 100))"
+review_window_close "$W"
+has "$(st "$W" PQ_REVIEW_WINDOWS)" "$((s0 + 100))-$((s0 + 150))" "a launch files the last try's window, ended when its .rc landed"
+eq "$(st "$W" PQ_REVIEW_AT)" "" "and clears the open one"
+rm -f "$W/review.rc"; no_feedback
+
+echo "== comments from before the upgrade are not answered: the author's count only after the stamp ==" >&2
+reset_caches; reset_logs
+O=$(mk_ready 37 oldpr w4:p7)
+set_panes "$(printf 'w4:p7\tclaude\tidle')"
+view sha1 base1 MERGEABLE CLEAN "build:SUCCESS"
+st_set "$O" PQ_WATCH_SINCE 2025-06-01T00:00:00Z          # a task already being watched, with no stamp
+jq -n '[{id:1, user:{login:"tom",type:"User"}, created_at:"2025-07-01T00:00:00Z", body:"CI failed on every shard"}]' > "$ISSUE"
+jq -n '[{id:2, user:{login:"tom",type:"User"}, in_reply_to_id:9, created_at:"2025-07-02T00:00:00Z", body:"Leaving this"}]' > "$INLINE"
+watch_task "$O" 0 >/dev/null 2>&1
+eq "$(prompts)" "0" "the first tick asks about none of them"
+M=$(st "$O" PQ_WATCH_MINE_SINCE)
+[ -n "$M" ] && ok || bad "and stamps the task"
+eq "$(st "$O" PQ_WATCH_SINCE)" "2025-06-01T00:00:00Z" "leaving what was handed over alone"
+jq -n --arg a "$(iso "$M" 30)" '[{id:3, user:{login:"tom",type:"User"}, created_at:$a, body:"now do this"}]' > "$ISSUE"
+watch_task "$O" 0 >/dev/null 2>&1
+eq "$(prompts)" "1" "a new unmarked one gets exactly one prompt"
+no_feedback
+
+echo "== a draft is watched for feedback from the moment it opens, but not for CI or conflicts ==" >&2
+reset_caches; reset_logs
+Z=$(mk_ready 38 draftpr w4:p8)
+st_set "$Z" PQ_REVIEW ""
+reset_caches; cache_row "$REPO" tom/draftpr 42 OPEN draft master
+set_panes "$(printf 'w4:p8\tclaude\tidle')"
+view sha1 base1 CONFLICTING DIRTY "build:FAILURE"
+watch_task "$Z" 0 >/dev/null 2>&1
+eq "$(prompts)" "0" "a draft's failing CI and conflict are not raised"
+jq -n --arg a "$(iso "$(st "$Z" PQ_WATCH_MINE_SINCE)" 30)" '[{id:1, user:{login:"tom",type:"User"}, created_at:$a, body:"while a draft"}]' > "$ISSUE"
+watch_task "$Z" 0 >/dev/null 2>&1
+eq "$(prompts)" "1" "Tom's comment on a draft reaches its agent"
+P=$(prompt_text)
+hasnt "$P" "CI failed" "about the comment alone"
+has "$(watch_task "$Z" 1 2>&1)" "" "dry run is quiet"
+no_feedback
+
+echo "== the review gate has the agent's turn: nothing is prompted, and its prompts move the watermark ==" >&2
+reset_caches; reset_logs
+H=$(mk_ready 39 gated w4:p9)
+set_panes "$(printf 'w4:p9\tclaude\tidle')"
+view sha1 base1 MERGEABLE CLEAN "build:SUCCESS"
+watch_task "$H" 0 >/dev/null 2>&1
+st_set "$H" PQ_WATCH_MINE_SINCE 2025-01-01T00:00:00Z; st_set "$H" PQ_WATCH_SINCE 2025-01-01T00:00:00Z
+jq -n '[{id:1, user:{login:"tom",type:"User"}, created_at:"2025-06-01T00:00:00Z", body:"hold on"}]' > "$ISSUE"
+for gate in pending running posted prompted; do
+  st_set "$H" PQ_REVIEW "$gate"
+  watch_task "$H" 0 >/dev/null 2>&1
+done
+eq "$(prompts)" "0" "not while the gate is pending, running, posted or prompted"
+st_set "$H" PQ_REVIEW posted; st_set "$H" PQ_WATCH_SINCE 2025-01-01T00:00:00Z
+review_deliver "$H" "Read the comments." "asked" "" >/dev/null 2>&1
+has "$(prompt_text)" "End every comment or reply you post on GitHub with $MARK" "a gate prompt carries the marker sentence"
+[ "$(st "$H" PQ_WATCH_SINCE)" != 2025-01-01T00:00:00Z ] && ok || bad "and moves the watermark to when it was sent"
+st_set "$H" PQ_REVIEW ready; reset_logs
+watch_task "$H" 0 >/dev/null 2>&1
+eq "$(prompts)" "0" "so what it was told to read is not asked twice"
 no_feedback
 
 echo "== an agent that is gone: handed to you, once ==" >&2
@@ -369,13 +478,11 @@ rm -f "$STUBBIN/.prompt-fail"
 watch_task "$B" 0 >/dev/null 2>&1
 eq "$(st "$B" PQ_WATCH_ASKED)" "ci" "it goes on the first tick the dialog is gone"
 
-echo "== not watched: a draft, a settled pull request, a gate not over, gh silent ==" >&2
+echo "== not watched: a settled pull request, a gate not over, gh silent ==" >&2
 reset_caches; reset_logs
 N=$(mk_ready 16 notyet w7:p1)
 set_panes "$(printf 'w7:p1\tclaude\tidle')"
 view sha1 base1 MERGEABLE UNSTABLE "build:FAILURE"
-reset_caches; cache_row "$REPO" tom/notyet 42 OPEN draft master
-watch_task "$N" 0 >/dev/null 2>&1
 reset_caches; cache_row "$REPO" tom/notyet 42 MERGED "" master
 watch_task "$N" 0 >/dev/null 2>&1
 reset_caches; cache_row "$REPO" tom/notyet 42 OPEN "" master
