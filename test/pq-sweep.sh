@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# test/pq-sweep.sh - the tick's sweep of per-process files whose process is gone.
+# test/pq-sweep.sh - the tick's sweep of per-process files whose process is gone:
+# a dead pid's go, a live pid's stay, and a dry-run tick removes nothing.
 #
 # SC2015: `ok` never fails, so `[ ... ] && ok || bad` is an if/else.
 # shellcheck disable=SC2015
@@ -13,8 +14,14 @@ PQ_HOME=$(mktemp -d)
 export PQ_HOME
 STUBBIN=$(mktemp -d)
 printf '#!/bin/sh\nexit 1\n' > "$STUBBIN/gh"
-printf '#!/bin/sh\nexit 1\n' > "$STUBBIN/claude"
-chmod +x "$STUBBIN/gh" "$STUBBIN/claude"
+cat > "$STUBBIN/herdr" <<'EOF'
+#!/bin/sh
+case "$*" in
+  "api snapshot") echo '{"result":{"snapshot":{"panes":[]}}}'; exit 0 ;;
+esac
+exit 1
+EOF
+chmod +x "$STUBBIN/gh" "$STUBBIN/herdr"
 export PATH="$STUBBIN:$PATH"
 
 # shellcheck source=/dev/null
@@ -28,27 +35,30 @@ eq() { [ "$1" = "$2" ] && ok || bad "$3 (got '$1', want '$2')"; }
 cleanup() { sandbox_cleanup; }
 trap cleanup EXIT
 
-REPO=$(mktemp -d)
-git init -q -b master "$REPO"
-git -C "$REPO" -c user.email=test@test -c user.name=test commit -q --allow-empty -m init
-mkdir -p "$REPO/.git/refs/remotes/origin"
-git -C "$REPO" update-ref refs/remotes/origin/master refs/heads/master
-git -C "$REPO" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
-
-DES=$(mktemp -d)
-printf '<html>board</html>\n' > "$DES/Board.dc.html"
-mkdir -p "$DES/other"; printf '<html>other</html>\n' > "$DES/other/Board.dc.html"
-printf '<html>x</html>\n' > "$DES/a,b.html"
+dead=$(sh -c 'echo $$')                 # a pid that has just exited
+stray_left() { find "$PQ_HOME" -maxdepth 1 -name ".*.$dead*" | wc -l | tr -d ' '; }
+make_strays() {
+  touch "$PQ_HOME/.pr.$dead" "$PQ_HOME/.pr.$dead.ans" "$PQ_HOME/.out.$dead" "$PQ_HOME/.rc.$dead" \
+        "$PQ_HOME/.afterjson.$dead" "$PQ_HOME/.ls.$dead.tsv" "$PQ_HOME/.after.$dead" \
+        "$PQ_HOME/.wtrm.$dead" "$PQ_HOME/.wtstop.$dead" "$PQ_HOME/.base.$dead" \
+        "$PQ_HOME/.basefetch.$dead" "$PQ_HOME/.prall.$dead" "$PQ_HOME/.prall.$dead.ans" \
+        "$PQ_HOME/.wterr.$dead"
+  mkdir "$PQ_HOME/.add.$dead"
+}
 
 echo "== sweep_stray ==" >&2
-dead=$(sh -c 'echo $$')                 # a pid that has just exited
-touch "$PQ_HOME/.pr.$dead" "$PQ_HOME/.pr.$dead.ans" "$PQ_HOME/.out.$dead" "$PQ_HOME/.rc.$dead" "$PQ_HOME/.afterjson.$dead" "$PQ_HOME/.ls.$dead.tsv" "$PQ_HOME/.base.$dead" "$PQ_HOME/.basefetch.$dead" "$PQ_HOME/.prall.$dead" "$PQ_HOME/.prall.$dead.ans" "$PQ_HOME/.wterr.$dead"
-mkdir "$PQ_HOME/.add.$dead"
+make_strays
 touch "$PQ_HOME/.base.$$" "$PQ_HOME/.prall.$$"
 sweep_stray
-left=$(find "$PQ_HOME" -maxdepth 1 -name ".*.$dead*" | wc -l | tr -d ' ')
-eq "$left" 0 "a dead pid's files go"
+eq "$(stray_left)" 0 "a dead pid's files go"
 [ -e "$PQ_HOME/.base.$$" ] && [ -e "$PQ_HOME/.prall.$$" ] && ok || bad "a live pid's files stay"
 
-echo "pass=$pass fail=$fail"
-[ "$fail" = 0 ]
+echo "== a tick sweeps, a dry-run tick does not ==" >&2
+make_strays
+tick_body 0 1 >/dev/null 2>&1
+[ "$(stray_left)" -gt 0 ] && ok || bad "a dry-run tick must remove nothing"
+tick_body 0 0 >/dev/null 2>&1
+eq "$(stray_left)" 0 "a real tick sweeps them"
+
+printf '\n%d passed, %d failed\n' "$pass" "$fail" >&2
+[ "$fail" -eq 0 ]

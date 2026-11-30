@@ -7493,15 +7493,17 @@ cmd_tick() {
 
 # Every one of these is named for the pid that wrote it and is removed by that
 # process on its normal way out (repo_base_reset, the pr_load_all callers, the
-# dispatch's own rm, task_stage). What reaches no such line - a `die` between a
-# load and its reset, a kill, a reboot - leaves its file behind for good, so the
-# tick sweeps the ones whose process is gone. A live pid's files are never
-# touched: they are another pq's working memory.
+# dispatch, shielded, after_json, cmd_ls, the tick's own passes, task_stage).
+# What reaches no such line - a `die` between a load and its reset, a kill, a
+# reboot - leaves its file behind for good, so the tick sweeps the ones whose
+# process is gone. A live pid's files are never touched: they are another pq's
+# working memory.
 sweep_stray() {
   local f pid
   for f in "$PQ_HOME"/.base.* "$PQ_HOME"/.basefetch.* "$PQ_HOME"/.prall.* \
            "$PQ_HOME"/.pr.* "$PQ_HOME"/.out.* "$PQ_HOME"/.rc.* "$PQ_HOME"/.afterjson.* \
-           "$PQ_HOME"/.ls.* "$PQ_HOME"/.wterr.* "$PQ_HOME"/.add.*; do
+           "$PQ_HOME"/.ls.* "$PQ_HOME"/.after.* "$PQ_HOME"/.wtrm.* "$PQ_HOME"/.wtstop.* \
+           "$PQ_HOME"/.wterr.* "$PQ_HOME"/.add.*; do
     [ -e "$f" ] || continue
     pid=${f##*/}; pid=${pid#.*.}; pid=${pid%%.*}
     case "$pid" in ''|*[!0-9]*) continue ;; esac
