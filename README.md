@@ -249,6 +249,7 @@ Outside any repo it asks which of the repos pq already knows.
 Esc or Ctrl-C at any question stops the add, and nothing is written.
 
 The last answer is the end of `pq add`: the task is written to `new/` and the command exits, so the herdr popup it runs in (`prefix+t`) closes at once.
+Each tick first removes the small per-process files (`.base.<pid>`, `.basefetch.<pid>`, `.prall.<pid>*`, `.wterr.<pid>`, `.add.<pid>`) that a `pq` process killed mid-run left in `$PQ_HOME`; a live process's are never touched.
 Naming takes a Haiku call and, when the name turns out to be taken, git and forge lookups and a second call - seconds of spinner for an answer none of the questions depends on - so it is the tick's job instead.
 
 #### Naming
