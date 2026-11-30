@@ -4600,8 +4600,6 @@ and resolve one with:
     gh api graphql -F id=<thread id> -f query='
       mutation($id: ID!) { resolveReviewThread(input: { threadId: $id }) { thread { isResolved } } }'
 
-Never wait for input - there is nobody watching.
-
 ## Comments on GitHub
 
 Every comment or reply you post on GitHub - an inline reply, a conversation comment, a review - ends with this line, on a line of its own:
@@ -4613,6 +4611,8 @@ The marker is how pq tells yours from his: a comment from that account without i
 pq passes his comments on to you whenever the pull request is open, a draft or not.
 Answer an inline comment on its thread, and resolve the thread when you fixed it.
 Answer a conversation comment or a review with one conversation comment that quotes it and says what you did and in which commit.
+
+Never wait for input - there is nobody watching.
 EOF
   } > "$tmp" || { rm -f "$tmp"; return 1; }
   mv "$tmp" "$d/contract.md"
