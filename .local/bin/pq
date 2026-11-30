@@ -240,7 +240,7 @@ PQ_STUCK_RE='^(\[stuck\]|stuck:)'
 # Paths that a trap has to clean up must be globals: an EXIT trap runs after the
 # function has returned, so a `local` it referenced is already out of scope - and
 # under `set -u` that turns the cleanup into an "unbound variable" error instead.
-PQ_STAGING=""; PQ_LOCK=""
+PQ_LOCK=""
 
 # A tick's one-line verdict. `pq tick` prints it directly; `pq run` collects it
 # instead, so it can drop a summary identical to the previous one and leave a log
@@ -251,7 +251,8 @@ summary() { PQ_SUMMARY=$*; [ "$PQ_RUN" = 1 ] || printf 'pq: %s\n' "$*" >&2; }
 msg()  { printf 'pq: %s\n' "$*" >&2; }
 # Amber and rose, unless NO_COLOR is set (https://no-color.org).
 warn() { if [ -n "${NO_COLOR:-}" ]; then msg "$*"; else printf '\033[38;2;246;193;119mpq: %s\033[0m\n' "$*" >&2; fi; }
-die()  { if [ -n "${NO_COLOR:-}" ]; then msg "$*"; else printf '\033[38;2;235;111;146mpq: %s\033[0m\n' "$*" >&2; fi; exit 1; }
+err()  { if [ -n "${NO_COLOR:-}" ]; then msg "$*"; else printf '\033[38;2;235;111;146mpq: %s\033[0m\n' "$*" >&2; fi; }
+die()  { err "$*"; exit 1; }
 
 # `tasks` is not a state and nothing walks it - see task_link.
 for d in $STATES tasks; do mkdir -p "$PQ_HOME/$d"; done
@@ -1660,6 +1661,169 @@ design_copy() {                         # src dest_dir
   cp "$1" "$dest"
 }
 
+# What a task built on others says about it, for the line `pq add` prints: the
+# last of the picks, said the way the tick will treat it.
+dep_say_of() {                          # repo after_vals -> one line, or nothing
+  local repo=$1 av b say=""
+  while IFS= read -r av; do
+    [ -n "$av" ] || continue
+    b=$(task_by_stamp "$av") || continue
+    if [ "$(task_kind "$b")" = design ]; then
+      say="after:  $(slug_of "$b") (design) - starts from $(local_base "$repo") once its pull request merges"
+    elif [ "$(hdr "$b/plan.md" repo)" = "$repo" ]; then
+      say="on:     $(slug_of "$b") - starts when its pull request is ready for review"
+    else
+      say="after:  $(slug_of "$b") ($(basename "$(hdr "$b/plan.md" repo)")) - starts once it merges"
+    fi
+  done <<<"$2"
+  [ -z "$say" ] || printf '%s' "$say"
+}
+
+# Everything that turns a plan into a task in new/, with nobody to ask: the plan,
+# the repo, the model and effort, the design paths and the stamps of what it
+# builds on, newline-joined, all as arguments. The wizard (`pq add`) and the
+# manifest (`pq submit`, planned) both end here.
+#
+# Prints the new task's directory. On any failure it says why on stderr, leaves
+# nothing in new/ and no staging directory, and returns 1 - it never exits the
+# caller, which is a tick or a loop of them.
+task_stage() {                          # plan repo model effort design_paths after_stamps
+  local plan=$1 repo=$2 model=$3 effort=$4 design_vals=$5 after_vals=$6
+  [ -f "$plan" ] || { err "no such plan: $plan"; return 1; }
+
+  # The design set: what the plan's text names and exists on disk, with what the
+  # caller gave.
+  local detected; detected=$(design_mentions "$plan")
+  [ -n "$detected" ] && design_vals="${design_vals}"$'\n'"${detected}"$'\n'
+  # The claude.ai links of that design, joined like the `design:` header - a
+  # link holds no comma. Written only beside a design set: a link is where the
+  # design in design/ was reviewed, and with no design/ there is nothing for it
+  # to stand beside.
+  local artifact_hdr; artifact_hdr=$(design_links "$plan" | paste -sd, - | sed 's/,/, /g')
+  # What the plan says about its review, read here and never asked: a plan
+  # without a tier is reviewed as deep, and the add says so (see "review tier").
+  # The header is written either way - `none` for no tier - because its absence is
+  # what marks a task added before tiers existed, which tier_task leaves alone.
+  local review_hdr budget_hdr
+  review_hdr=$(plan_review "$plan"); budget_hdr=$(plan_budget "$plan")
+  # A design plan says so too (see plan_kind), read the same way. Its pull request
+  # is the screenshots of its previews, so with no tier of its own it is visual
+  # rather than deep.
+  local kind_hdr; kind_hdr=$(plan_kind "$plan")
+  [ "$kind_hdr" = design ] && [ -z "$review_hdr" ] && review_hdr=visual
+
+  # The design set, resolved: every path exists, no two share a basename (they
+  # land in one design/ directory), and the header carries the basenames joined
+  # with ", " - which is why a comma in a filename is refused rather than
+  # written into a list it would then be read out of wrongly.
+  local design_files="" design_names="" design_hdr="" dfile dbase
+  while IFS= read -r dfile; do
+    [ -n "$dfile" ] || continue
+    dfile=$(design_expand "$dfile")
+    [ -f "$dfile" ] || { err "no such design file: $dfile"; return 1; }
+    dbase=$(basename "$dfile")
+    case "$dbase" in *,*) err "design filename contains a comma, which the design: header cannot carry: $dbase"; return 1 ;; esac
+    case $'\n'"$design_files" in *$'\n'"$dfile"$'\n'*) continue ;; esac
+    case $'\n'"$design_names" in *$'\n'"$dbase"$'\n'*) err "two design files share the name '$dbase' - rename one: $dfile"; return 1 ;; esac
+    design_files="$design_files$dfile"$'\n'
+    design_names="$design_names$dbase"$'\n'
+    design_hdr="${design_hdr:+$design_hdr, }$dbase"
+  done <<<"$design_vals"
+
+  # The dependency picked, as it is NOW, found by its stamp - a tick may have
+  # named it while the list was on screen. One with a branch resolves to its
+  # (label, repo, branch) here, before anything is written, so the dependency
+  # survives `pq rm` of it, its ageing out of done/, and its slug being reused
+  # (see "after: blockers"). One still in new/ has no branch to resolve to yet,
+  # and is held by its stamp in after.new until this task is named; so is the
+  # check for a cycle, which only the name can close (see "naming").
+  local after_lines="" after_new="" av b
+  while IFS= read -r av; do
+    [ -n "$av" ] || continue
+    b=$(task_by_stamp "$av") || { err "a task it builds on (stamp $av) no longer exists - nothing was added"; return 1; }
+    if [ "$(state_of "$b")" = new ]; then
+      after_new="$after_new$av"$'\n'
+    else
+      # The explicit $'\n' matters: command substitution strips ALL trailing
+      # newlines, so without it a single-blocker add would write an `after` file
+      # with none - and `while read` silently skips a final line that has no
+      # trailing newline, so after_state would read the file as empty and the
+      # blocker would never gate anything.
+      after_lines="${after_lines}$(after_line "$(slug_of "$b")" "$(hdr "$b/plan.md" repo)" "$(hdr "$b/plan.md" branch)" "$(task_kind "$b")")"$'\n'
+    fi
+  done <<<"$after_vals"
+
+  # The picker left out every plan already added, but a wizard can sit open for
+  # as long as you take to answer it, and a second add can add this same plan in
+  # that time. Asked again here, as the dependency is above, before anything is
+  # written.
+  grep -qFx -- "$plan" <<<"$(added_plans)" \
+    && { err "this plan has already been added - nothing was added"; return 1; }
+
+  # Allocated here, immediately before the directory is built - not earlier - so
+  # the stamp records when the task actually landed, not when the add began.
+  # Naming keeps it, so it is also where the task will sit in the queue.
+  local stamp; stamp=$(next_stamp)
+  local dir; dir="$PQ_HOME/new/$(task_name "$stamp" "$(title_slug "$plan")")"
+  [ -e "$dir" ] && { err "a task already exists at new/$(basename "$dir")"; return 1; }
+
+  # Build the task somewhere no tick can see, then move it into place. A task
+  # directory with no plan.md would be listed by `pq ls` as a blank row, matched by
+  # `find_task`, and named unattended with an empty `repo`. Assembling out of sight
+  # means a failed or interrupted add leaves nothing behind rather than something
+  # half-formed. Removed on every path it returns from, so no trap is needed; a kill mid-stage
+  # leaves `.add.<pid>` for the tick's sweep_stray.
+  local stage="$PQ_HOME/.add.$$"
+  rm -rf "$stage"
+  mkdir -p "$stage" || { err "could not create $stage"; return 1; }
+  # COPY, never move: ~/.claude/plans is Claude Code's directory and it prunes it,
+  # so the original is not ours to consume. `source` keeps the trail back.
+  #
+  # `branch:`, `intent:` and `security:` are naming's to write, each in its place
+  # among these: after `repo:`, after `effort:`, and before `model:` - where a
+  # plan that asks for a security review carries the key, which is what
+  # reconcile reads to open the security reviewer's ladder.
+  {
+    printf -- '---\n'
+    printf 'repo:     %s\n'   "$repo"
+    # Only for a design plan, like `design:` below: every other task keeps the
+    # header it always had.
+    [ -n "$kind_hdr" ] && printf 'kind:     %s\n' "$kind_hdr"
+    # Omitted entirely when unset rather than written empty - written only when
+    # there is a design set, so every task without one keeps the header it
+    # always had.
+    [ -n "$design_hdr" ] && printf 'design:   %s\n' "$design_hdr"
+    [ -n "$design_hdr" ] && [ -n "$artifact_hdr" ] && printf 'artifact: %s\n' "$artifact_hdr"
+    # The review tier always, `none` when the plan names none (see above); the
+    # budget only when the plan states one.
+    printf 'review:   %s\n' "${review_hdr:-none}"
+    [ -n "$budget_hdr" ] && printf 'budget:   %s\n' "$budget_hdr"
+    printf 'model:    %s\n'   "$model"
+    printf 'effort:   %s\n'   "$effort"
+    printf 'source:   %s\n'   "$plan"
+    printf 'added:    %s\n'   "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+    printf -- '---\n\n'
+    cat "$plan"
+  } > "$stage/plan.md" || { rm -rf "$stage"; err "could not write the task's plan.md"; return 1; }
+  [ -s "$stage/plan.md" ] || { rm -rf "$stage"; err "wrote an empty plan.md - refusing to queue it"; return 1; }
+  # Written to staging, not to $dir afterwards - the same reason plan.md is
+  # built here: a task with a plan but no `after` is exactly the kind of
+  # half-formed state this staging dance exists to rule out.
+  if [ -n "$after_lines" ]; then printf '%s' "$after_lines" > "$stage/after" || { rm -rf "$stage"; err "could not write the task's after"; return 1; }; fi
+  if [ -n "$after_new" ]; then printf '%s' "$after_new" > "$stage/after.new" || { rm -rf "$stage"; err "could not write the task's after.new"; return 1; }; fi
+  # The design files too, and for the same reason: the header names them, so a
+  # task must never land with a `design:` line and an empty design/.
+  if [ -n "$design_files" ]; then
+    mkdir -p "$stage/design" || { rm -rf "$stage"; err "could not create the task's design/"; return 1; }
+    while IFS= read -r dfile; do
+      [ -n "$dfile" ] || continue
+      design_copy "$dfile" "$stage/design" || { rm -rf "$stage"; err "could not copy the design file $dfile"; return 1; }
+    done <<<"$design_files"
+  fi
+  mv "$stage" "$dir" || { rm -rf "$stage"; err "could not move the new task into new/"; return 1; }
+  printf '%s\n' "$dir"
+}
+
 # The questions that shape how a task runs, asked once pick_plan has chosen a
 # plan. `model`, `effort`, `after_vals` and the `design_*` variables are
 # cmd_add's own locals, reached the same way pick_after reaches `after_vals`,
@@ -1708,7 +1872,7 @@ cmd_add() {
   local after_vals=""
   # The design set: paths, newline-joined like every other repeatable option,
   # gathered from the plan's own text (design_mentions) and from the wizard,
-  # then validated and copied in one place below. `design_hinted` is whether the
+  # then validated and copied by task_stage. `design_hinted` is whether the
   # plan reads as built from a design at all - what decides whether an empty set
   # earns a question.
   local design_vals="" design_hinted=0
@@ -1741,149 +1905,25 @@ cmd_add() {
 
   # The design set, before the wizard: what the plan's text names and exists on
   # disk. Whether the plan reads as built from a design at all is what the
-  # wizard's question turns on.
+  # wizard's question turns on. task_stage reads the plan's mentions again for
+  # itself, so a caller with no wizard gets the same set.
   design_hinted "$plan" && design_hinted=1
   local detected; detected=$(design_mentions "$plan")
   [ -n "$detected" ] && design_vals="${design_vals}${detected}"$'\n'
-  # The claude.ai links of that design, joined like the `design:` header - a
-  # link holds no comma. Written only beside a design set: a link is where the
-  # design in design/ was reviewed, and with no design/ there is nothing for it
-  # to stand beside.
-  local artifact_hdr; artifact_hdr=$(design_links "$plan" | paste -sd, - | sed 's/,/, /g')
-  # What the plan says about its review, read here and never asked: a plan
-  # without a tier is reviewed as deep, and the add says so (see "review tier").
-  # The header is written either way - `none` for no tier - because its absence is
-  # what marks a task added before tiers existed, which tier_task leaves alone.
-  local review_hdr budget_hdr
-  review_hdr=$(plan_review "$plan"); budget_hdr=$(plan_budget "$plan")
-  # A design plan says so too (see plan_kind), read the same way. Its pull request
-  # is the screenshots of its previews, so with no tier of its own it is visual
-  # rather than deep, and the add says where that came from.
-  local kind_hdr review_said=""
-  kind_hdr=$(plan_kind "$plan")
-  if [ "$kind_hdr" = design ] && [ -z "$review_hdr" ]; then
-    review_hdr=visual; review_said=" (a design plan that names no tier)"
-  fi
 
   add_wizard
 
-  # The design set, resolved: every path exists, no two share a basename (they
-  # land in one design/ directory), and the header carries the basenames joined
-  # with ", " - which is why a comma in a filename is refused rather than
-  # written into a list it would then be read out of wrongly.
-  local design_files="" design_names="" design_hdr="" dfile dbase
-  while IFS= read -r dfile; do
-    [ -n "$dfile" ] || continue
-    dfile=$(design_expand "$dfile")
-    [ -f "$dfile" ] || die "no such design file: $dfile"
-    dbase=$(basename "$dfile")
-    case "$dbase" in *,*) die "design filename contains a comma, which the design: header cannot carry: $dbase" ;; esac
-    case $'\n'"$design_files" in *$'\n'"$dfile"$'\n'*) continue ;; esac
-    case $'\n'"$design_names" in *$'\n'"$dbase"$'\n'*) die "two design files share the name '$dbase' - rename one: $dfile" ;; esac
-    design_files="$design_files$dfile"$'\n'
-    design_names="$design_names$dbase"$'\n'
-    design_hdr="${design_hdr:+$design_hdr, }$dbase"
-  done <<<"$design_vals"
+  local dir; dir=$(task_stage "$plan" "$repo" "$model" "$effort" "$design_vals" "$after_vals") || exit 1
 
-  # The dependency picked, as it is NOW, found by its stamp - a tick may have
-  # named it while the list was on screen. One with a branch resolves to its
-  # (label, repo, branch) here, before anything is written, so the dependency
-  # survives `pq rm` of it, its ageing out of done/, and its slug being reused
-  # (see "after: blockers"). One still in new/ has no branch to resolve to yet,
-  # and is held by its stamp in after.new until this task is named; so is the
-  # check for a cycle, which only the name can close (see "naming").
-  local after_lines="" after_new="" av b dep_say=""
-  while IFS= read -r av; do
-    [ -n "$av" ] || continue
-    b=$(task_by_stamp "$av") || die "the task you picked to build on has been removed since - nothing was added"
-    if [ "$(task_kind "$b")" = design ]; then
-      dep_say="after:  $(slug_of "$b") (design) - starts from $(local_base "$repo") once its pull request merges"
-    elif [ "$(hdr "$b/plan.md" repo)" = "$repo" ]; then
-      dep_say="on:     $(slug_of "$b") - starts when its pull request is ready for review"
-    else
-      dep_say="after:  $(slug_of "$b") ($(basename "$(hdr "$b/plan.md" repo)")) - starts once it merges"
-    fi
-    if [ "$(state_of "$b")" = new ]; then
-      after_new="$after_new$av"$'\n'
-    else
-      # The explicit $'\n' matters: command substitution strips ALL trailing
-      # newlines, so without it a single-blocker add would write an `after` file
-      # with none - and `while read` silently skips a final line that has no
-      # trailing newline, so after_state would read the file as empty and the
-      # blocker would never gate anything.
-      after_lines="${after_lines}$(after_line "$(slug_of "$b")" "$(hdr "$b/plan.md" repo)" "$(hdr "$b/plan.md" branch)" "$(task_kind "$b")")"$'\n'
-    fi
-  done <<<"$after_vals"
-
-  # The picker left out every plan already added, but the wizard can sit open for
-  # as long as you take to answer it, and a second `pq add` can add this same plan
-  # in that time. Asked again here, as the dependency is above, before anything
-  # is written.
-  grep -qFx -- "$plan" <<<"$(added_plans)" \
-    && die "this plan was added while you were answering - nothing was added"
-
-  # Allocated here, immediately before the directory is built - not earlier,
-  # alongside the rest of the parse - so the stamp records when the task
-  # actually landed, not when the command started and the wizard began asking.
-  # Naming keeps it, so it is also where the task will sit in the queue.
-  local stamp; stamp=$(next_stamp)
-  local dir; dir="$PQ_HOME/new/$(task_name "$stamp" "$(title_slug "$plan")")"
-  [ -e "$dir" ] && die "a task already exists at new/$(basename "$dir")"
-
-  # Build the task somewhere no tick can see, then move it into place. A task
-  # directory with no plan.md would be listed by `pq ls` as a blank row, matched by
-  # `find_task`, and named unattended with an empty `repo`. Assembling out of sight
-  # means a failed or interrupted add leaves nothing behind rather than something
-  # half-formed.
-  PQ_STAGING="$PQ_HOME/.add.$$"
-  rm -rf "$PQ_STAGING"; mkdir -p "$PQ_STAGING" || die "could not create $PQ_STAGING"
-  trap 'rm -rf "$PQ_STAGING"' EXIT
-  # COPY, never move: ~/.claude/plans is Claude Code's directory and it prunes it,
-  # so the original is not ours to consume. `source` keeps the trail back.
-  #
-  # `branch:`, `intent:` and `security:` are naming's to write, each in its place
-  # among these: after `repo:`, after `effort:`, and before `model:` - where a
-  # plan that asks for a security review carries the key, which is what
-  # reconcile reads to open the security reviewer's ladder.
-  {
-    printf -- '---\n'
-    printf 'repo:     %s\n'   "$repo"
-    # Only for a design plan, like `design:` below: every other task keeps the
-    # header it always had.
-    [ -n "$kind_hdr" ] && printf 'kind:     %s\n' "$kind_hdr"
-    # Omitted entirely when unset rather than written empty - written only when
-    # there is a design set, so every task without one keeps the header it
-    # always had.
-    [ -n "$design_hdr" ] && printf 'design:   %s\n' "$design_hdr"
-    [ -n "$design_hdr" ] && [ -n "$artifact_hdr" ] && printf 'artifact: %s\n' "$artifact_hdr"
-    # The review tier always, `none` when the plan names none (see above); the
-    # budget only when the plan states one.
-    printf 'review:   %s\n' "${review_hdr:-none}"
-    [ -n "$budget_hdr" ] && printf 'budget:   %s\n' "$budget_hdr"
-    printf 'model:    %s\n'   "$model"
-    printf 'effort:   %s\n'   "$effort"
-    printf 'source:   %s\n'   "$plan"
-    printf 'added:    %s\n'   "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-    printf -- '---\n\n'
-    cat "$plan"
-  } > "$PQ_STAGING/plan.md" || die "could not write the task's plan.md"
-  [ -s "$PQ_STAGING/plan.md" ] || die "wrote an empty plan.md - refusing to queue it"
-  # Written to staging, not to $dir afterwards - the same reason plan.md is
-  # built here: a task with a plan but no `after` is exactly the kind of
-  # half-formed state this staging dance exists to rule out.
-  [ -n "$after_lines" ] && printf '%s' "$after_lines" > "$PQ_STAGING/after"
-  [ -n "$after_new" ] && printf '%s' "$after_new" > "$PQ_STAGING/after.new"
-  # The design files too, and for the same reason: the header names them, so a
-  # task must never land with a `design:` line and an empty design/.
-  if [ -n "$design_files" ]; then
-    mkdir -p "$PQ_STAGING/design" || die "could not create the task's design/"
-    while IFS= read -r dfile; do
-      [ -n "$dfile" ] || continue
-      design_copy "$dfile" "$PQ_STAGING/design" || die "could not copy the design file $dfile"
-    done <<<"$design_files"
-  fi
-  mv "$PQ_STAGING" "$dir" || die "could not move the new task into new/"
-  trap - EXIT
+  # The summary reads what was written: the task's own header is what the tick
+  # will act on, so it is what is said.
+  local design_hdr artifact_hdr kind_hdr review_hdr budget_hdr review_said="" dep_say
+  design_hdr=$(hdr "$dir/plan.md" design); artifact_hdr=$(hdr "$dir/plan.md" artifact)
+  kind_hdr=$(hdr "$dir/plan.md" kind); review_hdr=$(hdr "$dir/plan.md" review)
+  budget_hdr=$(hdr "$dir/plan.md" budget)
+  [ "$review_hdr" = none ] && review_hdr=""
+  [ "$kind_hdr" = design ] && [ -z "$(plan_review "$plan")" ] && review_said=" (a design plan that names no tier)"
+  dep_say=$(dep_say_of "$repo" "$after_vals")
 
   msg "plan:   $plan"
   [ -n "$design_hdr" ] && msg "design: $design_hdr${artifact_hdr:+ - reviewed at $artifact_hdr}"
