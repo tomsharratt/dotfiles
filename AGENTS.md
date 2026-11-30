@@ -41,3 +41,9 @@ Every plan states, on their own lines, how much of a human its pull request need
 `skim` means read the review guide and skim the diff: logic with a small blast radius, mechanical changes.
 `visual` means the screenshots are the review: UI, copy and styling with no risky backend change.
 `pq` labels the pull request from these and raises the tier when the diff turns out riskier, so choose the lowest one that is honest.
+Every plan also states, on their own lines, the model and effort its planner suggests: `Model: sonnet`, `opus` or `fable`, and `Effort: low`, `medium`, `high`, `xhigh` or `max`.
+Use `sonnet` and `medium` by default, `opus` and `medium` for a `Kind: design` plan, and `opus` and `high` only for a plan that touches a very sensitive area - credentials and sessions, moving money, tenant isolation - and sparingly.
+A plan asking for `/security-review` is not by itself a reason for `high`.
+`pq add` starts its questions on these, so Enter takes the suggestion.
+A plan that must wait for something outside pq - a deploy, a bake check - also states `Hold: <reason>` on its own line, and Tom lets it go with `pq release <task>`.
+Never use `Hold:` for ordering: a series already runs in order.
