@@ -5967,24 +5967,37 @@ report_who()  { case "$1" in security) printf 'security reviewer' ;; visual) pri
 # so the watch has to know when it was running: every try's window, launch to end,
 # as `start-end,` epoch pairs in PQ_REVIEW_WINDOWS (a word, as state.env wants), since a later try overwrites
 # PQ_REVIEW_AT. A try's end is when its .rc landed, or when it was killed or
-# found vanished, else PQ_REVIEW_TIMEOUT after it began; the last try's is read
+# found vanished, else PQ_REVIEW_TIMEOUT after it began and never later than that; the last try's is read
 # from there rather than copied, until the next launch.
 review_window_end() {                   # task_dir -> epoch the current try ends or ended
   local end; end=$(st "$1" PQ_REVIEW_END)
   [ -n "$end" ] || end=$(stat -f %m "$1/review.rc" 2>/dev/null) || end=""
   # A try that vanished (the Mac slept, pq was killed) wrote neither: it is over
   # at the latest when pq would have killed it, never open for good.
-  if [ -z "$end" ] && [ -n "$(st "$1" PQ_REVIEW_AT)" ]; then
-    end=$(( $(st "$1" PQ_REVIEW_AT) + PQ_REVIEW_TIMEOUT ))
+  # Whatever was recorded, a try is over by then: a tick that notices a vanished
+  # try days later does not stretch its window to the tick.
+  local at cap; at=$(st "$1" PQ_REVIEW_AT)
+  if [ -n "$at" ]; then
+    cap=$(( at + PQ_REVIEW_TIMEOUT ))
+    if [ -z "$end" ] || [ "$end" -gt "$cap" ]; then end=$cap; fi
   fi
   printf '%s' "$end"
 }
+# The end of a try that was running and left no .rc: now, which the window caps.
+review_window_stop() {                  # task_dir stem
+  [ "$2" = review ] && [ -n "$(st "$1" PQ_REVIEW_AT)" ] && [ ! -f "$1/review.rc" ] \
+    && [ -z "$(st "$1" PQ_REVIEW_END)" ] && st_set "$1" PQ_REVIEW_END "$(epoch)"
+  return 0
+}
 review_window_close() {                 # task_dir - file the current try's window away
   local d=$1 at end
-  at=$(st "$d" PQ_REVIEW_AT); [ -n "$at" ] || return 0
-  end=$(review_window_end "$d"); [ -n "$end" ] || end=$(epoch)
-  st_set "$d" PQ_REVIEW_WINDOWS "$(st "$d" PQ_REVIEW_WINDOWS)$at-$end,"
-  st_set "$d" PQ_REVIEW_AT ""; st_set "$d" PQ_REVIEW_END ""
+  at=$(st "$d" PQ_REVIEW_AT)
+  if [ -n "$at" ]; then
+    end=$(review_window_end "$d")
+    st_set "$d" PQ_REVIEW_WINDOWS "$(st "$d" PQ_REVIEW_WINDOWS)$at-$end,"
+    st_set "$d" PQ_REVIEW_AT ""
+  fi
+  [ -z "$(st "$d" PQ_REVIEW_END)" ] || st_set "$d" PQ_REVIEW_END ""
 }
 # Every window as `start-end` words.
 review_windows() {                      # task_dir
@@ -6042,7 +6055,7 @@ reviewer_launch() {                     # task_dir stem cwd cmd...
 reviewer_kill() {                       # task_dir stem
   local d=$1 stem=$2 pid; pid=$(st "$d" "$(reviewer_key "$stem")_PID")
   cost_book "$d" "$stem"
-  [ "$stem" != review ] || [ -n "$(review_window_end "$d")" ] || st_set "$d" PQ_REVIEW_END "$(epoch)"
+  review_window_stop "$d" "$stem"
   if [ -n "$pid" ] && review_alive "$pid"; then
     kill -TERM -- "-$pid" 2>/dev/null || pkill -TERM -g "$pid" 2>/dev/null || true
   fi
@@ -6127,7 +6140,7 @@ review_collect() {                      # task_dir -> "ok N" | ok | empty | fail
 reviewer_try_failed() {                 # task_dir stem result why
   local d=$1 stem=$2 result=$3 why=$4 key noun final slug tries
   key=$(reviewer_key "$stem")
-  [ "$stem" != review ] || [ -n "$(st "$d" PQ_REVIEW_END)" ] || st_set "$d" PQ_REVIEW_END "$(epoch)"
+  review_window_stop "$d" "$stem"
   case "$stem" in review) noun=review; final=posted ;; *) noun=$(report_noun "$stem"); final="done" ;; esac
   slug=$(slug_of "$d"); tries=$(st "$d" "${key}_TRIES"); tries=${tries:-0}
   st_set "$d" "${key}_RESULT" "$result"
@@ -6501,6 +6514,7 @@ review_task() {                         # task_dir dry
           st_set "$d" PQ_REVIEW_FIRST "$(st "$d" PQ_REVIEW_RESULT)"
           st_set "$d" PQ_REVIEW_TRIES 0; st_set "$d" PQ_REVIEW_RESULT ""; st_set "$d" PQ_REVIEW_POSTED ""
           st_set "$d" PQ_REVIEW_RETRY_AT ""; st_set "$d" PQ_REVIEW_SPLIT ""; st_set "$d" PQ_REVIEW_WAIT ""
+          review_window_close "$d"
           st_set "$d" PQ_REVIEW pending
           [ -z "$(st "$d" PQ_WRAPUP_SINCE)" ] || st_set "$d" PQ_WRAPUP_SINCE ""
           msg "$slug: the answers to the review of #$pr added $lines app line$([ "$lines" = 1 ] || printf s) - a second review reads them next"
@@ -6545,6 +6559,9 @@ review_deliver() {                      # task_dir text okmsg staged
   code=$(agent_prompt "$d" "$text"); rc=$?
   case "$rc" in
     0)
+      # The first gate prompt sends the agent through every inline comment, Tom's
+      # included, so the watch does not hand those over again once the gate is over.
+      [ -n "$(st "$d" PQ_WATCH_GATE_AT)" ] || st_set "$d" PQ_WATCH_GATE_AT "$(now)"
       st_set "$d" PQ_REVIEW prompted; st_set "$d" PQ_REVIEW_PROMPTED "$(now)"; st_set "$d" PQ_REVIEW_WAIT ""
       st_set "$d" PQ_REVIEW_STAGED "$staged"
       # This tick's snapshot predates the prompt and still reads idle, so a
@@ -7056,15 +7073,16 @@ watch_detail() {                        # repo pr -> the line, or nothing when g
 # not the same answer as 0. MINE is the stamp the author's own unmarked comments
 # count after (the later of it and SINCE), and WINDOWS the code reviewer's
 # `start-end` epoch pairs (review_windows), inside which an unmarked comment from
-# the author is the reviewer's, not Tom's.
-watch_feedback() {                      # repo pr since author mine windows -> count<TAB>logins<TAB>newest
-  local repo=$1 pr=$2 since=$3 author=$4 mine=${5:-} wins=${6:-} inline issue reviews
+# the author is the reviewer's, not Tom's. GATE is when the first gate prompt sent
+# the agent through every inline comment: inline ones before it are already answered.
+watch_feedback() {                      # repo pr since author mine windows gate -> count<TAB>logins<TAB>newest
+  local repo=$1 pr=$2 since=$3 author=$4 mine=${5:-} wins=${6:-} gate=${7:-} inline issue reviews
   [ -n "$mine" ] || mine=$since
   [[ "$mine" < "$since" ]] && mine=$since
   inline=$(cd "$repo" 2>/dev/null && gh api --paginate "repos/{owner}/{repo}/pulls/$pr/comments" 2>/dev/null) || return 1
   issue=$(cd "$repo" 2>/dev/null && gh api --paginate "repos/{owner}/{repo}/issues/$pr/comments" 2>/dev/null) || return 1
   reviews=$(cd "$repo" 2>/dev/null && gh api --paginate "repos/{owner}/{repo}/pulls/$pr/reviews" 2>/dev/null) || return 1
-  jq -nr --arg since "$since" --arg mine "$mine" --arg author "$author" --arg mark "$PQ_AGENT_MARK" --arg wins "$wins" \
+  jq -nr --arg since "$since" --arg mine "$mine" --arg author "$author" --arg mark "$PQ_AGENT_MARK" --arg wins "$wins" --arg gate "$gate" \
      --slurpfile inline <(printf '%s' "$inline") --slurpfile issue <(printf '%s' "$issue") \
      --slurpfile reviews <(printf '%s' "$reviews") '
     def person: (.user.type // "") != "Bot" and ((.user.login // "") | endswith("[bot]") | not);
@@ -7076,7 +7094,8 @@ watch_feedback() {                      # repo pr since author mine windows -> c
     def tom($at; $windowed): (other | not) and (((.body // "") | contains($mark)) | not) and ($at > $mine)
                   and ($windowed | not or (($at | fromdateiso8601) as $t | [ $w[] | select($t >= .[0] and $t <= .[1]) ] | length == 0));
     def theirs($at): other and $at > $since;
-    ( [ ($inline | add // [])[]  | select(person and (theirs(.created_at) or tom(.created_at; .in_reply_to_id == null)))
+    ( [ ($inline | add // [])[]  | select(person and ($gate == "" or .created_at > $gate)
+                                           and (theirs(.created_at) or tom(.created_at; .in_reply_to_id == null)))
                                   | {at: .created_at, who: .user.login} ]
     + [ ($issue | add // [])[]   | select(person and (theirs(.created_at) or tom(.created_at; false)))
                                   | {at: .created_at, who: .user.login} ]
@@ -7165,10 +7184,12 @@ watch_task() {                          # task_dir dry
   [ -z "$(st "$d" PQ_STACK_ASKED)" ] || return 0
   pr=$(st "$d" PQ_PR); [ -n "$pr" ] || pr=$num
   # Two stamps. PQ_WATCH_SINCE is what has been handed over; PQ_WATCH_MINE_SINCE
-  # is when this watch first saw the task, and the author's own unmarked comments
-  # only count after it: the agents of pull requests already open had posted
-  # unmarked replies before they knew the marker, and asking each to answer
-  # itself on the first tick would be noise.
+  # is when the review gate opened (stamped where reconcile opens it, so a draft's
+  # comments during the gate count), and the author's own unmarked comments only
+  # count after it. A task already past the gate when this arrived has none, and
+  # gets it here on the first tick: the agents of pull requests already open had
+  # posted unmarked replies before they knew the marker, and asking each to answer
+  # itself would be noise.
   local mine; since=$(st "$d" PQ_WATCH_SINCE); mine=$(st "$d" PQ_WATCH_MINE_SINCE)
   if [ -z "$mine" ]; then
     mine=$(now)
@@ -7194,7 +7215,7 @@ watch_task() {                          # task_dir dry
     need=ci; fp=$(fingerprint "$head" "$jobs"); what=$failed
   else
     local fb n
-    fb=$(watch_feedback "$repo" "$pr" "$since" "$author" "$mine" "$(review_windows "$d")") || fb=""
+    fb=$(watch_feedback "$repo" "$pr" "$since" "$author" "$mine" "$(review_windows "$d")" "$(st "$d" PQ_WATCH_GATE_AT)") || fb=""
     IFS=$'\t' read -r n what newest <<<"$fb"
     [ "${n:-0}" -gt 0 ] 2>/dev/null && need=review
   fi

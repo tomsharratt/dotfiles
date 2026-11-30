@@ -384,14 +384,18 @@ eq "$(prompts)" "1" "once the reviewer has ended, an unmarked comment is Tom's"
 eq "$(st "$W" PQ_WATCH_SINCE)" "$(iso "$S" 200)" "and only that one"
 # A reply and a conversation comment made inside a reviewer window are Tom's.
 jq -n --arg a "$(iso "$S" 120)" '[{id:5, user:{login:"tom",type:"User"}, in_reply_to_id:3, created_at:$a, body:"reply"}]' > "$INLINE"
+jq -n --arg a "$(iso "$S" 121)" '[{id:6, user:{login:"tom",type:"User"}, created_at:$a, body:"conversation"}]' > "$ISSUE"
 st_set "$W" PQ_WATCH_SINCE "$(iso "$S" 100)"; reset_logs
 st_set "$W" PQ_REVIEW_WINDOWS ""; st_set "$W" PQ_REVIEW_AT "$((s0 + 100))"; rm -f "$W/review.rc"
 watch_task "$W" 0 >/dev/null 2>&1
 eq "$(prompts)" "1" "a reply under a thread inside a window still counts"
+has "$(prompt_text)" "from tom" "and a conversation comment inside one, both handed over"
+no_feedback
 # A vanished try (no .rc, no end) is over by PQ_REVIEW_TIMEOUT, not open for good.
-printf 0 > "$W/review.rc"; TZ=UTC touch -t "$(date -u -r $((s0 + 150)) '+%Y%m%d%H%M.%S')" "$W/review.rc"
-rm -f "$W/review.rc"
-eq "$(review_windows "$W")" " $((s0 + 100))-$((s0 + 100 + PQ_REVIEW_TIMEOUT))" "a vanished try's window ends PQ_REVIEW_TIMEOUT after it began"
+# A noticed-late end is capped at the timeout (the vanished path itself is driven in pq-review.sh).
+rm -f "$W/review.rc"; st_set "$W" PQ_REVIEW_END "$((s0 + 100 + 5 * PQ_REVIEW_TIMEOUT))"
+eq "$(review_windows "$W")" " $((s0 + 100))-$((s0 + 100 + PQ_REVIEW_TIMEOUT))" "an end noticed long after the timeout is capped at it"
+st_set "$W" PQ_REVIEW_END ""
 printf 0 > "$W/review.rc"; TZ=UTC touch -t "$(date -u -r $((s0 + 150)) '+%Y%m%d%H%M.%S')" "$W/review.rc"
 # reviewer_launch files the finished try away.
 st_set "$W" PQ_REVIEW_AT "$((s0 + 100))"
@@ -437,7 +441,7 @@ set_panes "$(printf 'w4:p8\tclaude\tidle')"
 eq "$(watch_task "$Z" 1 2>&1 | grep -c "would prompt")" "1" "a dry run says what it would do"
 no_feedback
 
-echo "== the review gate has the agent's turn: nothing is prompted, and its prompts move the watermark ==" >&2
+echo "== the review gate has the agent's turn: nothing is prompted, and what was said meanwhile is handed over after it ==" >&2
 reset_caches; reset_logs
 H=$(mk_ready 39 gated w4:p9)
 set_panes "$(printf 'w4:p9\tclaude\tidle')"
@@ -458,6 +462,13 @@ eq "$(st "$H" PQ_WATCH_SINCE)" "2025-01-01T00:00:00Z" "and leaves the watermark,
 st_set "$H" PQ_REVIEW ready; reset_logs
 watch_task "$H" 0 >/dev/null 2>&1
 eq "$(prompts)" "1" "Tom's comment from during the gate reaches the agent once it is over"
+[ -n "$(st "$H" PQ_WATCH_GATE_AT)" ] && ok || bad "the first gate prompt is stamped"
+# An inline comment from before it was read by the gate prompt, so it is not asked twice.
+st_set "$H" PQ_WATCH_SINCE 2025-01-01T00:00:00Z; st_set "$H" PQ_WATCH_GATE_AT 2025-07-01T00:00:00Z
+jq -n '[{id:1, user:{login:"tom",type:"User"}, in_reply_to_id:null, created_at:"2025-06-01T00:00:00Z", body:"answered in the gate"}]' > "$INLINE"
+echo '[]' > "$ISSUE"; reset_logs; set_panes "$(printf 'w4:p9\tclaude\tidle')"
+watch_task "$H" 0 >/dev/null 2>&1
+eq "$(prompts)" "0" "an inline comment from before the gate prompt is not handed over again"
 no_feedback
 
 echo "== an agent that is gone: handed to you, once ==" >&2
