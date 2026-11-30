@@ -267,6 +267,43 @@ out=$(submit "$(mkmanifest r6 "$G")"); rc=$?
 eq "$rc" 0 "a Repo: with a trailing slash submits"
 eq "$(hdr "$(task_of "$G")/plan.md" repo)" "$REPO2" "and is queued against the normalised path"
 
+# Round two of review findings.
+reset
+A=$(mkplan q-a); B=$(mkplan q-b)
+M=$(mkmanifest t1 "$A"); submit "$M" >/dev/null; name_all
+task_stage "$B" "$REPO" sonnet medium "" "" >/dev/null; name_all
+mv "$(task_of "$A")" "$PQ_HOME/queue/" 2>/dev/null; mv "$(task_of "$B")" "$PQ_HOME/queue/" 2>/dev/null
+M=$(mkmanifest t1 "$A" "$B"); out=$(submit "$M"); rc=$?
+eq "$rc" 0 "an adopted task in queue/ submits"
+[ -s "$(task_of "$B")/after" ] && ok || bad "an adopted task in queue/ gets its after line"
+# An adopted task that already builds on the last entry is not a fork.
+reset
+A=$(mkplan u-a); B=$(mkplan u-b)
+M=$(mkmanifest t2 "$A"); submit "$M" >/dev/null
+task_stage "$B" "$REPO" sonnet medium "" "$(stamp_of "$(task_of "$A")")" >/dev/null
+M=$(mkmanifest t2 "$A" "$B"); out=$(submit "$M"); rc=$?
+eq "$rc" 0 "appending a task that already builds on the last entry is no fork"
+# Adopting must not make a loop.
+reset
+X=$(mkplan v-x); Y=$(mkplan v-y)
+task_stage "$Y" "$REPO" sonnet medium "" "" >/dev/null
+task_stage "$X" "$REPO" sonnet medium "" "$(stamp_of "$(task_of "$Y")")" >/dev/null
+M=$(mkmanifest t3 "$X" "$Y"); out=$(submit "$M")
+has "$out" "not chained: its predecessor already waits on it" "a loop is refused with a message"
+[ ! -f "$(task_of "$Y")/after.new" ] && ok || bad "no loop was written"
+# A relative Repo: is an error.
+reset
+G=$(mkplan w-g "\nRepo: ../x\n")
+out=$(submit "$(mkmanifest t4 "$G")"); rc=$?
+eq "$rc" 1 "a relative Repo: fails"
+# A series recorded before manifest.last still hides its paths.
+reset
+N=$(mkplan w-n); G=$(mkplan w-q)
+M=$(mkmanifest t5 --notes "$N" "$G"); submit "$M" >/dev/null
+mv "$PQ_HOME/series/$(series_id "$M")/manifest.last" "$PQ_HOME/series/$(series_id "$M")/manifest.json"
+rows=$(printf '1\t%s\n' "$N" | unadded_plans)
+eq "$rows" "" "an old record's notes stay hidden"
+
 echo "== the tick lock ==" >&2
 reset
 L=$(mkplan lock1)

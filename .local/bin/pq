@@ -2015,7 +2015,9 @@ series_id() { printf '%s' "$1" | shasum -a 256 | cut -c1-16; }
 # Every queue and notes path of every series record, one per line.
 series_paths() {
   local f
-  for f in "$PQ_HOME"/series/*/manifest.last; do
+  for f in "$PQ_HOME"/series/*/; do
+    # manifest.json alone is a record from before manifest.last existed.
+    f=${f}manifest.last; [ -f "$f" ] || f=${f%last}json
     [ -f "$f" ] && jq -r '((.queue // []) + (.notes // []))[] | strings' "$f" 2>/dev/null
   done
   return 0
@@ -2054,7 +2056,9 @@ submit_repo() {                         # plan cwd_repo
   local r; r=$(plan_repo "$1")
   if [ -n "$r" ]; then
     r=$(design_expand "$r")
-    r=$( (cd "$r" 2>/dev/null && pwd -P) || printf '%s' "$r")
+    # Only an absolute path is normalised; anything else stays as written and
+    # fails the main-checkout check.
+    case "$r" in /*) r=$( (CDPATH='' cd -- "$r" 2>/dev/null && pwd -P) || printf '%s' "$r") ;; esac
   else r=$2; fi
   printf '%s' "$r"
 }
@@ -2069,20 +2073,45 @@ task_open() {                           # task_dir
   esac
 }
 
+# Does task A wait on task B, directly or through what it waits on? Followed by
+# stamp for a task still in new/ and by branch otherwise.
+task_leads_to() {                       # task_dir target_dir [depth]
+  local a=$1 target=$2 depth=${3:-0} s r b t
+  [ "$a" = "$target" ] && return 0
+  [ "$depth" -lt 40 ] || return 1
+  while IFS= read -r s; do
+    [ -n "$s" ] || continue
+    t=$(task_by_stamp "$s") && task_leads_to "$t" "$target" $((depth + 1)) && return 0
+  done <<<"$(cat "$a/after.new" 2>/dev/null)"
+  while IFS=$'\t' read -r _ r b _; do
+    [ -n "$b" ] || continue
+    t=$(task_by_branch "$r" "$b") && task_leads_to "$t" "$target" $((depth + 1)) && return 0
+  done <<<"$(after_list "$a")"
+  return 1
+}
+
 # An adopted task is part of the line: while it has not started and builds on
 # nothing, it is given the entry before it, as `pq after` would. Says what it did,
 # or that it does not build on its predecessor.
 adopt_chain() {                         # task_dir dep_stamp -> text for the output line
   local d=$1 dep=$2 b
   [ -n "$dep" ] || return 0
+  b=$(task_by_stamp "$dep") || return 0
+  # A line is single and has no loop: refuse a predecessor that already waits on
+  # this task, and one something else already builds on.
+  if task_leads_to "$b" "$d"; then printf ' - not chained: its predecessor already waits on it'; return 0; fi
+  if [ "$(hdr "$b/plan.md" repo)" = "$(hdr "$d/plan.md" repo)" ] \
+     && built_on_by "$(built_on "$d")" "$(hdr "$b/plan.md" repo)" "$(hdr "$b/plan.md" branch)" "$dep" >/dev/null; then
+    printf ' - not chained: something else already builds on its predecessor'; return 0
+  fi
   if [ -s "$d/after" ] || [ -s "$d/after.new" ]; then
     printf ' - it already builds on something else, so not on its predecessor'; return 0
   fi
   case "$(state_of "$d")" in
     new) printf '%s\n' "$dep" > "$d/after.new"; printf ' - now builds on its predecessor' ;;
     queue)
-      b=$(task_by_stamp "$dep") && [ "$(state_of "$b")" != new ] || { printf ' - does not build on its predecessor, which is not named yet'; return 0; }
-      after_add "$(slug_of "$b")" "$(hdr "$b/plan.md" repo)" "$(hdr "$b/plan.md" branch)" "$(task_kind "$b")"
+      [ "$(state_of "$b")" != new ] || { printf ' - does not build on its predecessor, which is not named yet'; return 0; }
+      after_add "$d" "$(slug_of "$b")" "$(hdr "$b/plan.md" repo)" "$(hdr "$b/plan.md" branch)" "$(task_kind "$b")"
       printf ' - now builds on its predecessor' ;;
     *) printf ' - already started, so it does not build on its predecessor' ;;
   esac
@@ -2153,7 +2182,7 @@ cmd_submit() {
     repo=$(submit_repo "$p" "")
     if [ -n "$repo" ]; then
       [ "$(main_checkout "$repo")" = "$repo" ] \
-        || errs="$errs$p: the 'Repo:' line must name the main checkout of a git repository, not '$repo'"$'\n'
+        || errs="$errs$p: the 'Repo:' line must be an absolute path and name the main checkout of a git repository, not '$repo'"$'\n'
     elif [ -z "$cwd_repo" ]; then
       errs="$errs$p: no 'Repo:' line, and pq submit was not run inside a git repository"$'\n'
     fi
@@ -2192,7 +2221,7 @@ cmd_submit() {
     # A stack is a single line: refuse one something already builds on, as the
     # picker does (same repo only; elsewhere it is a wait for a merge).
     if [ -n "$first_dep" ] && [ "$(hdr "$after_task/plan.md" repo)" = "$first_repo" ] \
-       && built_on_by "$(built_on)" "$first_repo" "$(hdr "$after_task/plan.md" branch)" "$first_dep" >/dev/null; then
+       && built_on_by "$(built_on "$dtask")" "$first_repo" "$(hdr "$after_task/plan.md" branch)" "$first_dep" >/dev/null; then
       errs="${errs}$p: $(slug_of "$after_task") already has a task built on it"$'\n'
     fi
   fi
