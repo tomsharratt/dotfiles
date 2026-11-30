@@ -382,6 +382,17 @@ jq -n --arg a "$(iso "$S" 110)" --arg b "$(iso "$S" 200)" '[
 watch_task "$W" 0 >/dev/null 2>&1
 eq "$(prompts)" "1" "once the reviewer has ended, an unmarked comment is Tom's"
 eq "$(st "$W" PQ_WATCH_SINCE)" "$(iso "$S" 200)" "and only that one"
+# A reply and a conversation comment made inside a reviewer window are Tom's.
+jq -n --arg a "$(iso "$S" 120)" '[{id:5, user:{login:"tom",type:"User"}, in_reply_to_id:3, created_at:$a, body:"reply"}]' > "$INLINE"
+st_set "$W" PQ_WATCH_SINCE "$(iso "$S" 100)"; reset_logs
+st_set "$W" PQ_REVIEW_WINDOWS ""; st_set "$W" PQ_REVIEW_AT "$((s0 + 100))"; rm -f "$W/review.rc"
+watch_task "$W" 0 >/dev/null 2>&1
+eq "$(prompts)" "1" "a reply under a thread inside a window still counts"
+# A vanished try (no .rc, no end) is over by PQ_REVIEW_TIMEOUT, not open for good.
+printf 0 > "$W/review.rc"; TZ=UTC touch -t "$(date -u -r $((s0 + 150)) '+%Y%m%d%H%M.%S')" "$W/review.rc"
+rm -f "$W/review.rc"
+eq "$(review_windows "$W")" " $((s0 + 100))-$((s0 + 100 + PQ_REVIEW_TIMEOUT))" "a vanished try's window ends PQ_REVIEW_TIMEOUT after it began"
+printf 0 > "$W/review.rc"; TZ=UTC touch -t "$(date -u -r $((s0 + 150)) '+%Y%m%d%H%M.%S')" "$W/review.rc"
 # reviewer_launch files the finished try away.
 st_set "$W" PQ_REVIEW_AT "$((s0 + 100))"
 review_window_close "$W"
@@ -421,7 +432,9 @@ watch_task "$Z" 0 >/dev/null 2>&1
 eq "$(prompts)" "1" "Tom's comment on a draft reaches its agent"
 P=$(prompt_text)
 hasnt "$P" "CI failed" "about the comment alone"
-has "$(watch_task "$Z" 1 2>&1)" "" "dry run is quiet"
+jq -n --arg a "$(iso "$(st "$Z" PQ_WATCH_MINE_SINCE)" 90)" '[{id:2, user:{login:"tom",type:"User"}, created_at:$a, body:"again"}]' > "$ISSUE"
+set_panes "$(printf 'w4:p8\tclaude\tidle')"
+eq "$(watch_task "$Z" 1 2>&1 | grep -c "would prompt")" "1" "a dry run says what it would do"
 no_feedback
 
 echo "== the review gate has the agent's turn: nothing is prompted, and its prompts move the watermark ==" >&2
@@ -437,13 +450,14 @@ for gate in pending running posted prompted; do
   watch_task "$H" 0 >/dev/null 2>&1
 done
 eq "$(prompts)" "0" "not while the gate is pending, running, posted or prompted"
-st_set "$H" PQ_REVIEW posted; st_set "$H" PQ_WATCH_SINCE 2025-01-01T00:00:00Z
-review_deliver "$H" "Read the comments." "asked" "" >/dev/null 2>&1
-has "$(prompt_text)" "End every comment or reply you post on GitHub with $MARK" "a gate prompt carries the marker sentence"
-[ "$(st "$H" PQ_WATCH_SINCE)" != 2025-01-01T00:00:00Z ] && ok || bad "and moves the watermark to when it was sent"
+st_set "$H" PQ_REVIEW posted
+review_deliver "$H" "Read the comments. Never wait for input - there is nobody watching." "asked" "" >/dev/null 2>&1
+P=$(prompt_text)
+has "$P" "End every comment or reply you post on GitHub with $MARK on a line of its own; a comment without it from the pull request author account is Tom, and is answered like any reviewer comment. Never wait for input" "a gate prompt carries the marker sentence before its never-wait line"
+eq "$(st "$H" PQ_WATCH_SINCE)" "2025-01-01T00:00:00Z" "and leaves the watermark, so what was said during the gate is handed over after it"
 st_set "$H" PQ_REVIEW ready; reset_logs
 watch_task "$H" 0 >/dev/null 2>&1
-eq "$(prompts)" "0" "so what it was told to read is not asked twice"
+eq "$(prompts)" "1" "Tom's comment from during the gate reaches the agent once it is over"
 no_feedback
 
 echo "== an agent that is gone: handed to you, once ==" >&2

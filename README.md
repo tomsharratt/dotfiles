@@ -761,7 +761,7 @@ A design review that does not happen asks the implementer to compare its screens
 
 The review gate ends when the implementer marks its pull request ready, and for a long time that was the last thing `pq` said to it.
 What happens to a pull request after that - CI failing, the base moving until it conflicts, a person leaving review comments - was left for whoever looked next, which was you typing into the pane: "The CI is failing, maybe just flakey", "can you resolve the merge conflicts on the PR".
-So a task is watched while its pull request is open - a person's comments from the moment it opens, a draft included, and CI and conflicts once its gate reached `ready` and it is not a draft - and its agent is prompted about the one thing most in the way of a merge:
+So a task is watched while its pull request is open - a person's comments, a draft included once its review gate is over, and CI and conflicts once its gate reached `ready` and it is not a draft - and its agent is prompted about the one thing most in the way of a merge:
 
 - **conflict** - the pull request no longer merges into its base; the agent is told to rebase onto it and push with `--force-with-lease --force-if-includes`, never to merge it in, since any ready pull request can become the bottom of a stack and a merge commit would stop the stack merging - and, for an agent dispatched before its contract said so, that this replaces the old rule against rewriting a ready pull request; a stacked task is told to move only its own layer, `git rebase --onto <base head> <fork>`, since the layer below may have been rebased itself, and pq records that head as its new fork point
 - **ci** - every check has finished and at least one failed; the prompt names each failed check and its run, and says how to rerun a job that is flaky rather than broken
@@ -769,10 +769,10 @@ So a task is watched while its pull request is open - a person's comments from t
 
 Every comment `pq`'s own agents post is made from the account that opened the pull request, and so is anything you write yourself, so the author alone cannot tell a person from an agent.
 The marker can: agents end every comment they post with `<!-- pq:agent -->` on a line of its own (their contract says so, and so does every prompt `pq` sends that leads to a post, for agents dispatched before it did), and so do the security and design reports `pq` posts.
-Any unmarked comment from the author's account is yours - an inline comment, a reply on a thread, a conversation comment, a review body - except one made while the code reviewer was running, since it posts its inline comments unmarked from the same account; `pq` records each reviewer try's window for that.
+Any unmarked comment from the author's account is yours - an inline comment, a reply on a thread, a conversation comment, a review body - except a top-level inline comment or review body made while the code reviewer was running, since it posts those unmarked from the same account; `pq` records each reviewer try's window for that.
 Bots never count.
-Only what arrived after the watch began counts, and for the author's own unmarked comments only after the first tick that saw the task, so pull requests already open when this arrived are not asked about the replies their agents posted earlier.
-Nothing is prompted while the review gate has the agent's turn, and each gate prompt, which tells the agent to read every comment, moves the watch forward to when it was sent.
+Only what arrived after the watch began counts, and for the author's own unmarked comments only after the review gate opened (or, for a task already past it, the first tick that saw it), so pull requests already open when this arrived are not asked about the replies their agents posted earlier.
+Nothing is prompted while the review gate has the agent's turn, so a draft is watched once its gate is over, and what was said meanwhile is handed over then.
 Anyone who can comment on the repository can instruct its agents this way, as was already true of other people.
 
 Each condition is asked about once, and only of an idle agent that is not on a dialog.

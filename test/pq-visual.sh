@@ -376,7 +376,7 @@ eq "$(st "$G" PQ_VISUAL_POSTED)" "1" "and posted"
 grep -qx "pq-visual-posted stop" "$STUBBIN/.axi-calls" && ok || bad "its browser session is stopped once it is collected: $(cat "$STUBBIN/.axi-calls" 2>/dev/null)"
 has "$(cat "$PQ_HOME/.out")" "design review of #42 posted (\$2.50, 5m0s)" "with its cost"
 eq "$(cut -f7 <<<"$(cost_sum "$G")")" "2.5" "in the ledger under its own kind"
-cmp -s "$G/visual.md" "$VREPORT" && ok || bad "visual.md is the report"
+{ cat "$VREPORT"; printf '\n\n<!-- pq:agent -->\n'; } | cmp -s "$G/visual.md" - && ok || bad "visual.md is the report, marked"
 body=$(cat "$STUBBIN/.comment-body" 2>/dev/null)
 has "$body" "_An independent \`/design-review\` of this pull request against its design, run by pq._" "led by a line saying what it is"
 has "$body" "1. **Must fix - Summary, 1440: the title is the wrong size.**" "then the report, whole"

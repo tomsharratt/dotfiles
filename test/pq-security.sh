@@ -406,7 +406,7 @@ eq "$(st "$G" PQ_SECURITY_RESULT)" "ok" "as ok"
 eq "$(st "$G" PQ_SECURITY_POSTED)" "1" "and posted"
 has "$(cat "$PQ_HOME/.out")" "security review of #42 posted (\$0.90, 1m30s)" "with its cost"
 eq "$(cut -f1,5,6 <<<"$(cost_sum "$G")")" $'2.1\t1.2\t0.9' "and both reviewers are in the task's ledger, each under its own kind"
-cmp -s "$G/security.md" "$REPORT" && ok || bad "security.md is the report the reviewer replied with"
+{ cat "$REPORT"; printf '\n\n<!-- pq:agent -->\n'; } | cmp -s "$G/security.md" - && ok || bad "security.md is the report the reviewer replied with, marked so a post of the file is not Tom's"
 has "$(cat "$GH_LOG")" "pr comment 42 --body-file" "pq posted it on the pull request itself"
 body=$(cat "$STUBBIN/.comment-body" 2>/dev/null)
 has "$body" "_An independent \`/security-review\` of this pull request, run by pq because its plan asked for one._" "led by a line saying what it is"

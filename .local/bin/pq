@@ -93,8 +93,8 @@
 # the plan asks for one - and prompts the implementer to resolve what they found
 # and mark the pull request ready - see the `review gate` section. Once it is
 # ready, the pull request is still watched - a conflict or failed CI - and a
-# person's comments reach the agent from the moment it opens, a draft too, to be
-# answered on GitHub (see "watching a ready pull request"). And a stacked task's agent is asked to move its layer when the one
+# person's comments reach the agent while it is open, a draft too once its review
+# gate is over, to be answered on GitHub (see "watching a ready pull request"). And a stacked task's agent is asked to move its layer when the one
 # below is rebased, or merges without GitHub restacking it (see "restacking a
 # layer").
 #
@@ -4608,7 +4608,7 @@ Every comment or reply you post on GitHub - an inline reply, a conversation comm
 
 pq, its reviewers and Tom all comment from the account that opened the pull request.
 The marker is how pq tells yours from his: a comment from that account without it is Tom's, and you answer it like any reviewer's.
-pq passes his comments on to you whenever the pull request is open, a draft or not.
+pq passes his comments on to you while the pull request is open, a draft included, once its review gate is over; what he said during the gate reaches you after it.
 Answer an inline comment on its thread, and resolve the thread when you fixed it.
 Answer a conversation comment or a review with one conversation comment that quotes it and says what you did and in which commit.
 
@@ -5966,11 +5966,17 @@ report_who()  { case "$1" in security) printf 'security reviewer' ;; visual) pri
 # The code reviewer posts its inline comments from the author's account, unmarked,
 # so the watch has to know when it was running: every try's window, launch to end,
 # as `start-end,` epoch pairs in PQ_REVIEW_WINDOWS (a word, as state.env wants), since a later try overwrites
-# PQ_REVIEW_AT. A try's end is when its .rc landed, or when it was killed; the
-# last try's is read from there rather than copied, until the next launch.
-review_window_end() {                   # task_dir -> epoch the current try ended, or nothing while it runs
+# PQ_REVIEW_AT. A try's end is when its .rc landed, or when it was killed or
+# found vanished, else PQ_REVIEW_TIMEOUT after it began; the last try's is read
+# from there rather than copied, until the next launch.
+review_window_end() {                   # task_dir -> epoch the current try ends or ended
   local end; end=$(st "$1" PQ_REVIEW_END)
   [ -n "$end" ] || end=$(stat -f %m "$1/review.rc" 2>/dev/null) || end=""
+  # A try that vanished (the Mac slept, pq was killed) wrote neither: it is over
+  # at the latest when pq would have killed it, never open for good.
+  if [ -z "$end" ] && [ -n "$(st "$1" PQ_REVIEW_AT)" ]; then
+    end=$(( $(st "$1" PQ_REVIEW_AT) + PQ_REVIEW_TIMEOUT ))
+  fi
   printf '%s' "$end"
 }
 review_window_close() {                 # task_dir - file the current try's window away
@@ -5980,13 +5986,13 @@ review_window_close() {                 # task_dir - file the current try's wind
   st_set "$d" PQ_REVIEW_WINDOWS "$(st "$d" PQ_REVIEW_WINDOWS)$at-$end,"
   st_set "$d" PQ_REVIEW_AT ""; st_set "$d" PQ_REVIEW_END ""
 }
-# Every window as `start-end` words, the running try's end open (far off).
+# Every window as `start-end` words.
 review_windows() {                      # task_dir
   local d=$1 at end; at=$(st "$d" PQ_REVIEW_AT)
   st "$d" PQ_REVIEW_WINDOWS | tr ',' ' '
   [ -n "$at" ] || return 0
   end=$(review_window_end "$d")
-  printf ' %s-%s' "$at" "${end:-9999999999}"
+  printf ' %s-%s' "$at" "$end"
 }
 
 reviewer_launch() {                     # task_dir stem cwd cmd...
@@ -6121,6 +6127,7 @@ review_collect() {                      # task_dir -> "ok N" | ok | empty | fail
 reviewer_try_failed() {                 # task_dir stem result why
   local d=$1 stem=$2 result=$3 why=$4 key noun final slug tries
   key=$(reviewer_key "$stem")
+  [ "$stem" != review ] || [ -n "$(st "$d" PQ_REVIEW_END)" ] || st_set "$d" PQ_REVIEW_END "$(epoch)"
   case "$stem" in review) noun=review; final=posted ;; *) noun=$(report_noun "$stem"); final="done" ;; esac
   slug=$(slug_of "$d"); tries=$(st "$d" "${key}_TRIES"); tries=${tries:-0}
   st_set "$d" "${key}_RESULT" "$result"
@@ -6202,8 +6209,7 @@ report_post() {                         # task_dir repo pr stem -> 0 posted
     *)        head='_An independent `/design-review` of this pull request against its design, run by pq._' ;;
   esac
   { printf '%s\n\n' "$head"
-    cat "$d/$stem.md"
-    printf '\n%s\n' "$PQ_AGENT_MARK"; } > "$body" 2>/dev/null || { rm -f "$body"; return 1; }
+    cat "$d/$stem.md"; } > "$body" 2>/dev/null || { rm -f "$body"; return 1; }
   (cd "$repo" 2>/dev/null && gh pr comment "$pr" --body-file "$body") >/dev/null 2>&1; rc=$?
   rm -f "$body"
   return "$rc"
@@ -6530,12 +6536,15 @@ review_task() {                         # task_dir dry
 review_deliver() {                      # task_dir text okmsg staged
   local d=$1 text=$2 okmsg=$3 staged=${4:-} slug code rc
   slug=$(slug_of "$d")
-  code=$(agent_prompt "$d" "$text$(agent_mark_sentence)"); rc=$?
+  # The marker sentence goes before the closing never-wait line, as watch_prompt's does.
+  local never="Never wait for input - there is nobody watching." mark; mark=$(agent_mark_sentence)
+  case "$text" in
+    *"$never") text="${text%"$never"}${mark# } $never" ;;
+    *) text="$text$mark" ;;
+  esac
+  code=$(agent_prompt "$d" "$text"); rc=$?
   case "$rc" in
     0)
-      # The prompt tells the agent to read every comment, so the watch starts
-      # after it: nothing already said is asked twice.
-      st_set "$d" PQ_WATCH_SINCE "$(now)"
       st_set "$d" PQ_REVIEW prompted; st_set "$d" PQ_REVIEW_PROMPTED "$(now)"; st_set "$d" PQ_REVIEW_WAIT ""
       st_set "$d" PQ_REVIEW_STAGED "$staged"
       # This tick's snapshot predates the prompt and still reads idle, so a
@@ -6871,7 +6880,9 @@ report_step() {                         # task_dir dry pr pstate stem
         case "$(report_collect "$d" "$stem")" in
           ok)
             [ "$dry" = 1 ] && { msg "would record $slug's $noun as done"; return 0; }
-            jq -j '.result' "$d/$stem.json" > "$d/$stem.md" 2>/dev/null
+            # Marked in the file itself: the follow-up may hand it to the agent to
+            # post, and it must not read as Tom's when it is.
+            { jq -j '.result' "$d/$stem.json"; printf '\n\n%s\n' "$PQ_AGENT_MARK"; } > "$d/$stem.md" 2>/dev/null
             st_set "$d" "$key" "done"; st_set "$d" "${key}_RESULT" ok
             local cost; cost=$(fmt_cost "$(jq -r '.total_cost_usd // empty' "$d/$stem.json" 2>/dev/null)" \
                                         "$(jq -r '.duration_ms // empty' "$d/$stem.json" 2>/dev/null)")
@@ -6969,8 +6980,8 @@ review_cell() {                         # task_dir
 #              a prompt per check as they come in
 #   review     feedback from a person: an inline comment or reply, a review with
 #              a verdict or a body, a comment on the conversation. Watched from
-#              the moment the pull request opens, a draft too; the other two only
-#              once it is ready
+#              the moment the pull request opens, a draft too once the review gate
+#              is over; the other two only once it is ready
 #
 # Every comment pq's own agents post is under the account the pull request was
 # opened from - the implementer, both reviewers, pq's security report - and so is
@@ -6980,11 +6991,11 @@ review_cell() {                         # task_dir
 # author counts when a comment is unmarked and was not made inside a window of the
 # code reviewer, whose inline comments are posted unmarked from the same account
 # (review_windows). Either way only what arrived after PQ_WATCH_SINCE, and the
-# author's only after PQ_WATCH_MINE_SINCE as well, the tick the watch first saw the
-# task: agents of pull requests already open had posted unmarked replies before
-# they knew the marker. While the review gate has the agent's turn nothing is
-# prompted, and each gate prompt moves PQ_WATCH_SINCE to when it was sent, since it
-# tells the agent to read every comment. Anyone who can comment on the repository
+# author's only after PQ_WATCH_MINE_SINCE as well, stamped when the review gate
+# opens, or on the first tick that saw a task already past it: agents of pull
+# requests already open had posted unmarked replies before they knew the marker.
+# While the review gate has the agent's turn nothing is prompted; what was said
+# meanwhile is handed over after it. Anyone who can comment on the repository
 # can therefore instruct its agents, as was already true of other people.
 #
 # Each condition is asked about once. CI's fingerprint is the head commit and
@@ -7060,17 +7071,19 @@ watch_feedback() {                      # repo pr since author mine windows -> c
     def other: (.user.login // "") != $author;
     ($wins | split(" ") | map(select(. != "") | split("-") | map(tonumber))) as $w |
     # an author comment is a person when unmarked, outside every reviewer window and after MINE
-    def tom($at): (other | not) and (((.body // "") | contains($mark)) | not) and ($at > $mine)
-                  and (($at | fromdateiso8601) as $t | [ $w[] | select($t >= .[0] and $t <= .[1]) ] | length == 0);
+    # The reviewer posts top-level inline comments and review bodies, so only those
+    # are excused inside its windows; a reply or a conversation comment is a person.
+    def tom($at; $windowed): (other | not) and (((.body // "") | contains($mark)) | not) and ($at > $mine)
+                  and ($windowed | not or (($at | fromdateiso8601) as $t | [ $w[] | select($t >= .[0] and $t <= .[1]) ] | length == 0));
     def theirs($at): other and $at > $since;
-    ( [ ($inline | add // [])[]  | select(person and (theirs(.created_at) or tom(.created_at)))
+    ( [ ($inline | add // [])[]  | select(person and (theirs(.created_at) or tom(.created_at; .in_reply_to_id == null)))
                                   | {at: .created_at, who: .user.login} ]
-    + [ ($issue | add // [])[]   | select(person and (theirs(.created_at) or tom(.created_at)))
+    + [ ($issue | add // [])[]   | select(person and (theirs(.created_at) or tom(.created_at; false)))
                                   | {at: .created_at, who: .user.login} ]
     + [ ($reviews | add // [])[] | (.submitted_at // "") as $at
                                   | select(person and $at != ""
                                            and (.state == "CHANGES_REQUESTED" or ((.body // "") != ""))
-                                           and (theirs($at) or tom($at)))
+                                           and (theirs($at) or tom($at; true)))
                                   | {at: $at, who: .user.login} ] ) as $all
     | [ ($all | length), ([ $all[].who ] | unique | join(", ")), ([ $all[].at ] | max // "") ] | @tsv'
 }
@@ -7107,7 +7120,7 @@ or force-pushing a ready pull request. $tail" ;;
       printf '%s' "${sync}CI failed on pull request #$pr: $what. \
 Read why (gh pr checks $pr, then gh run view <run> --log-failed for each failed run), fix the cause and push. \
 If a failure has nothing to do with this change and is a flaky test, rerun only the failed jobs \
-(gh run rerun <run> --failed) and say so in a comment on the pull request. $tail" ;;
+(gh run rerun <run> --failed) and say so in a comment on the pull request.$(agent_mark_sentence) $tail" ;;
     review)
       printf '%s' "${sync}There is new review feedback on pull request #$pr, from $what. \
 Read all of it (gh api repos/{owner}/{repo}/pulls/$pr/comments for the inline threads, gh pr view $pr --comments for the rest) \
@@ -7122,9 +7135,10 @@ comment that quotes it and says what you did and in which commit. Leave none una
 watch_task() {                          # task_dir dry
   local d=$1 dry=$2 slug repo branch num prstate draft pr since detail pstate ready=""
   [ -z "$(st "$d" PQ_REAPED)" ] || return 0
-  # Feedback is watched from the moment the pull request opens; CI and conflicts
-  # only once it is ready. A gate with the agent's turn is neither: a task that
-  # has not started it, or is past it, is watched.
+  # Feedback is watched while the pull request is open, a draft too; CI and
+  # conflicts only once it is ready. The review gate has the agent's turn while it
+  # runs, so nothing is prompted then: what was said meanwhile is handed over
+  # after it, which is why PQ_WATCH_SINCE does not move with a gate prompt.
   case "$(st "$d" PQ_REVIEW)" in
     ready) ready=1 ;;
     ""|lapsed|skipped) ;;
@@ -7133,8 +7147,8 @@ watch_task() {                          # task_dir dry
   slug=$(slug_of "$d"); repo=$(hdr "$d/plan.md" repo); branch=$(hdr "$d/plan.md" branch)
   num=""; prstate=""; draft=""
   IFS=$'\t' read -r num prstate draft <<<"$(pr_get "$repo" "$branch")"
-  # Merged or closed is reap's; a draft is back in its author's hands; no row this
-  # tick is nothing to judge. None of them costs a call. A settled pull request
+  # Merged or closed is reap's; no row this
+  # tick is nothing to judge. Neither costs a call; a draft is watched for feedback only. A settled pull request
   # ends the watch, and whatever it had asked or handed over goes with it - left
   # behind, a merged task read `fixing conflict` in `pq ls` for good.
   case "${prstate:-}" in
@@ -8037,6 +8051,8 @@ tick_body() {                           # cap dry
           # `review gate` section for what happens to it from the next pass on.
           # So does the security reviewer's ladder, for a plan that asked.
           st_set "$d" PQ_REVIEW pending
+          # Tom's own unmarked comments count from here (see watch_task).
+          st_set "$d" PQ_WATCH_MINE_SINCE "$(now)"
           [ "$(hdr "$d/plan.md" security)" = yes ] && st_set "$d" PQ_SECURITY pending
           visual_wanted "$d" && st_set "$d" PQ_VISUAL pending
           local spent; spent=$(cost_total "$d")
