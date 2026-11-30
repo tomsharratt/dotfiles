@@ -41,7 +41,7 @@ Not armed: say so, and tell him to answer in the session.
 
 ## 4. Revise from comments
 
-Answer each comment with the Claude Docs `create` tool, as an utterance whose parent is the thread root, and make the change it asks for with `update` and `answering` set to that root.
+Answer each comment sent to Claude with the Claude Docs `create` tool, as an utterance whose parent is the thread root, and make the change it asks for with `update` and `answering` set to that root.
 Never reply through `ArtifactComments`: that reply lands in a relay thread that never reaches the doc.
 Use `ArtifactComments` only to watch.
 Keep the Engineering part and the rest of the doc in step.
