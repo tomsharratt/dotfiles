@@ -41,7 +41,9 @@ case "\$1 \$2" in
   "agent start")
     if [ -f "$STUBBIN/.start-fail" ]; then printf '{"error":{"code":"agent_start_failed"}}\n'; exit 1; fi
     printf '{"id":"x","result":{"started":true}}\n'; exit 0 ;;
-  "agent prompt") printf '{"id":"x","result":{"submitted":true}}\n'; exit 0 ;;
+  "agent prompt")
+    if [ -f "$STUBBIN/.prompt-fail" ]; then printf '{"error":{"code":"boom"}}\n'; exit 1; fi
+    printf '{"id":"x","result":{"submitted":true}}\n'; exit 0 ;;
 esac
 exit 1
 STUB
@@ -72,7 +74,7 @@ unset HERDR_ENV HERDR_SOCKET_PATH HERDR_WORKSPACE_ID
 
 reset_caches() { PR_CACHE="$PQ_HOME/.test.pr"; PR_ANS="$PQ_HOME/.test.ans"; : > "$PR_CACHE"; : > "$PR_ANS"; }
 cache_row() { printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$@" >> "$PR_CACHE"; }
-reset_logs() { : > "$HERDR_LOG"; rm -f "$STUBBIN/.start-fail"; }
+reset_logs() { : > "$HERDR_LOG"; rm -f "$STUBBIN/.start-fail" "$STUBBIN/.prompt-fail"; }
 set_panes() {
   PIDX=$1; PIDX_OK=1
   jq -Rs 'split("\n") | map(select(length > 0) | split("\t")
@@ -196,7 +198,7 @@ perm_dir=$(task_home "$D"); mkdir -p "$perm_dir"; printf '{"event":"permission",
 watch_task "$D" 0 >/dev/null 2>&1
 watch_task "$D" 0 >/dev/null 2>&1
 eq "$(starts)" "1" "the snapshot knows the agent is back"
-[ -f "$perm_dir/agent.json" ] && bad "agent.json should be cleared" || ok
+eq "$(agent_event "$D" | cut -f1)" "idle" "the stale record is rewritten as idle"
 
 echo "== a need its agent already had its goes at is handed over, not revived ==" >&2
 reset_caches; reset_logs
@@ -205,30 +207,78 @@ out=$(watch_task "$D" 0 2>&1)
 eq "$(starts)" "0" "no resume"
 has "$out" "its agent has had 3 goes at fixing it" "handed over for the real reason"
 
-echo "== a shell outside the worktree root gets a new workspace; a failed start closes it ==" >&2
+echo "== a shell outside the worktree root is left to you; a failed start closes its new workspace ==" >&2
 reset_caches; reset_logs
 D=$(mk_task sub w13:p1)
 PIDX=$(printf 'w13:p1\t\t\t%s/sub\t%s/sub' "$WT" "$WT"); PIDX_OK=1
-touch "$STUBBIN/.start-fail"
 watch_task "$D" 0 >/dev/null 2>&1
-eq "$(creates)" "1" "opened a workspace rather than resume from a subdirectory"
-has "$(cat "$HERDR_LOG")" "workspace	close	w9" "and closed it when the start failed"
+eq "$(starts)$(creates)" "00" "no resume from a subdirectory, and no second workspace beside the task's own"
+reset_logs
+D=$(mk_task closes w15:p1); set_panes ""; touch "$STUBBIN/.start-fail"
+watch_task "$D" 0 >/dev/null 2>&1
+has "$(cat "$HERDR_LOG")" "workspace	close	w9" "a workspace opened for a start that failed is closed"
 
-echo "== the review gate sends a resumed agent its last prompt again ==" >&2
+echo "== a resume that took is proven by a later hook record; one that did not is bounded ==" >&2
 reset_caches; reset_logs
-D=$(mk_task resend w14:p1); st_set "$D" PQ_REVIEW prompted
-printf 'finish it' > "$D/gate-prompt.txt"
-cache_row "$REPO" tom/resend 42 OPEN 1 master
-reset_caches; cache_row "$REPO" tom/resend 42 OPEN true master
+D=$(mk_task loop w16:p1); set_panes "$(printf 'w16:p1\t\t')"
+st_set "$D" PQ_REVIVES 2; st_set "$D" PQ_REVIVED_AT 100
+agent_revivable "$D" && bad "two unproven revives are the limit" || ok
+perm_dir=$(task_home "$D"); mkdir -p "$perm_dir"; printf '{"event":"idle","at":200}' > "$perm_dir/agent.json"
+agent_revivable "$D" && ok || bad "a hook record after the resume proves it"
+eq "$(st "$D" PQ_REVIVES)" "" "and the count starts over"
+
+echo "== a resume rewrites a stale permission record as idle and clears an unsent nudge ==" >&2
+reset_caches; reset_logs
+D=$(mk_task fresh w17:p1); set_panes ""
+perm_dir=$(task_home "$D"); mkdir -p "$perm_dir"; printf '{"event":"permission","at":1}' > "$perm_dir/agent.json"
+st_set "$D" PQ_SENT_AT 5; st_set "$D" PQ_WRAPUP_SINCE 2026-01-01T00:00:00Z
+agent_revive "$D" >/dev/null 2>&1
+eq "$(agent_event "$D" | cut -f1)" "idle" "idle, so the quiet check sees the agent"
+eq "$(st "$D" PQ_SENT_AT)$(st "$D" PQ_WRAPUP_SINCE)" "" "nothing left over from before the restart"
+
+echo "== a gate already answered before the restart is not asked again ==" >&2
+reset_caches; reset_logs
+D=$(mk_task answered w18:p1); st_set "$D" PQ_REVIEW prompted; st_set "$D" PQ_REVIEW_STAGED 1
+st_set "$D" PQ_REVIEW_PROMPTED 1970-01-01T00:01:40Z
+printf 'x' > "$D/gate-prompt.txt"
+cache_row "$REPO" tom/answered 42 OPEN true master
+perm_dir=$(task_home "$D"); mkdir -p "$perm_dir"; printf '{"event":"idle","at":500}' > "$perm_dir/agent.json"
 set_panes ""
 review_task "$D" 0 >/dev/null 2>&1
-eq "$(st "$D" PQ_REVIEW)" "prompted" "still prompted"
-eq "$(st "$D" PQ_REVIEW_RESEND)" "1" "owing the prompt"
+eq "$(st "$D" PQ_REVIEW_RESEND)" "" "no resend"
+eq "$(agent_event "$D" | cut -f1,2)" "$(printf 'idle\t500')" "and the record that says it answered is kept"
+
+echo "== the review gate sends a resumed agent exactly the prompt it was last given ==" >&2
+reset_caches; reset_logs
+D=$(mk_task resend w14:p1); st_set "$D" PQ_REVIEW posted
+cache_row "$REPO" tom/resend 42 OPEN true master
+set_panes "$(printf 'w14:p1\tclaude\tidle')"
+review_task "$D" 0 >/dev/null 2>&1
+eq "$(st "$D" PQ_REVIEW)" "prompted" "the follow-up went"
+FIRST=$(grep '^agent	prompt	' "$HERDR_LOG" | tail -1 | cut -f4)
+[ -n "$FIRST" ] && ok || bad "a prompt was sent"
+reset_logs
+set_panes ""
+reset_caches; cache_row "$REPO" tom/resend 42 OPEN true master
+st_set "$D" PQ_WRAPUP_SINCE 2026-01-01T00:00:00Z
+review_task "$D" 0 >/dev/null 2>&1
+eq "$(st "$D" PQ_REVIEW_RESEND)" "1" "owing the prompt after the resume"
 set_panes "$(printf 'w9:p1\tclaude\tidle')"
+reset_caches; cache_row "$REPO" tom/resend 42 OPEN true master
+st_set "$D" PQ_WRAPUP_SINCE 2026-01-01T00:00:00Z
 review_task "$D" 0 >/dev/null 2>&1
 eq "$(grep -c '^agent	prompt	' "$HERDR_LOG")" "1" "sent once it reads idle"
-has "$(grep '^agent	prompt	' "$HERDR_LOG")" "finish it" "the same text"
+eq "$(grep '^agent	prompt	' "$HERDR_LOG" | tail -1 | cut -f4)" "$FIRST" "the same text, mark sentence and all"
 eq "$(st "$D" PQ_REVIEW_RESEND)" "" "and no longer owed"
+eq "$(st "$D" PQ_WRAPUP_SINCE)" "" "the wrap-up clock starts over"
+reset_logs
+st_set "$D" PQ_REVIEW_RESEND 1; touch "$STUBBIN/.prompt-fail"
+reset_caches; cache_row "$REPO" tom/resend 42 OPEN true master
+review_task "$D" 0 >/dev/null 2>&1
+reset_caches; cache_row "$REPO" tom/resend 42 OPEN true master
+out=$(review_task "$D" 0 2>&1)
+eq "$(st "$D" PQ_REVIEW_WAIT)" "error" "a failed resend is said once, not silently retried"
+eq "$out" "" "and not every tick"
 
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

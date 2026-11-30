@@ -4693,8 +4693,9 @@ agent_start() {                         # task_dir pane model effort [claude arg
 # loses the conversation; `claude --resume` brings it back whole, its system
 # prompt included. So everywhere pq would hand a task over because "its agent is
 # gone" (the watch, the review gate, the restack) it revives the agent first and
-# prompts it on the next tick, once the pane reads idle. Two failed tries
-# (PQ_REVIVES, cleared when a prompt next lands), then the hand-over as before.
+# prompts it on the next tick, once the pane reads idle. Two tries
+# (PQ_REVIVES, cleared once the resumed agent has proved itself: a prompt lands, or
+# its hooks write a record after the resume), then the hand-over as before.
 REVIVES=2
 
 # The implementer's conversation: the one dispatch chose, or - for a task
@@ -4712,14 +4713,30 @@ agent_session() {                       # task_dir -> session id, or nothing
   return 0
 }
 
+# 1 when the pane's shell sits at the worktree root (or herdr gave no cwd).
+pane_rooted() {                         # pane worktree
+  awk -F'\t' -v p="$1" -v w="$2" '$1 == p { print ((($4 == "" && $5 == "") || $4 == w || $5 == w) ? 1 : 0); exit }' <<<"$PIDX"
+}
+
 # Whether this task's gone agent can be brought back, and has tries left.
 agent_revivable() {                     # task_dir -> 0 yes
-  local d=$1 repo branch wt tries pstate prstate
+  local d=$1 repo branch wt tries pstate prstate pane
   [ -z "$(st "$d" PQ_REAPED)" ] || return 1
   wt=$(st "$d" PQ_WORKTREE); [ -n "$wt" ] && [ -d "$wt" ] || return 1
+  # A resume that took - a hook record stamped after it - is proven, and its
+  # count starts over; one that did not is what the bound is for.
+  local at revived; revived=$(st "$d" PQ_REVIVED_AT)
+  at=$(agent_event "$d" | cut -f2)
+  if [ -n "$revived" ] && [ "${at:-0}" -gt "$revived" ] 2>/dev/null; then st_clear "$d" PQ_REVIVES PQ_REVIVED_AT; fi
   tries=$(st "$d" PQ_REVIVES); [ "${tries:-0}" -lt "$REVIVES" ] 2>/dev/null || return 1
-  pstate=$(pane_state "$(task_pane "$d")")
-  case "$pstate" in noagent|missing) ;; *) return 1 ;; esac
+  pane=$(task_pane "$d"); pstate=$(pane_state "$pane")
+  case "$pstate" in
+    missing) ;;
+    # A shell not at the worktree root would resume from the wrong directory,
+    # and a second workspace would orphan the task's own: left to you.
+    noagent) [ "$(pane_rooted "$pane" "$wt")" = 1 ] || return 1 ;;
+    *) return 1 ;;
+  esac
   repo=$(hdr "$d/plan.md" repo); branch=$(hdr "$d/plan.md" branch)
   prstate=$(pr_get "$repo" "$branch" | cut -f2)
   case "$prstate" in MERGED|CLOSED) return 1 ;; esac
@@ -4732,32 +4749,37 @@ agent_revivable() {                     # task_dir -> 0 yes
 # its conversation). 0 when herdr has an agent up; the caller prompts it on a
 # later tick. Never dies.
 agent_revive() {                        # task_dir -> 0 an agent is up again
-  local d=$1 slug pane pstate sid wt model effort tries where json ws="" rooted
+  local d=$1 slug pane pstate sid wt model effort tries where json ws="" revived_now
   agent_revivable "$d" || return 1
   slug=$(slug_of "$d"); sid=$(agent_session "$d"); wt=$(st "$d" PQ_WORKTREE)
   model=$(hdr "$d/plan.md" model); effort=$(hdr "$d/plan.md" effort)
   pane=$(task_pane "$d"); pstate=$(pane_state "$pane")
-  rooted=$(awk -F'\t' -v p="$pane" -v w="$wt" '$1 == p { print ((($4 == "" && $5 == "") || $4 == w || $5 == w) ? 1 : 0); exit }' <<<"$PIDX")
+  tries=$(st "$d" PQ_REVIVES); st_set "$d" PQ_REVIVES "$(( ${tries:-0} + 1 ))"; revived_now=$(epoch); st_set "$d" PQ_REVIVED_AT "$revived_now"
   where="in its pane"
-  if [ "$pstate" = missing ] || [ "$rooted" != 1 ]; then
+  if [ "$pstate" = missing ]; then
     shielded herdr_api workspace create --cwd "$wt" --label "$slug" --no-focus
     json=$SHIELDED_OUT
     pane=$(jq -r '.result.root_pane.pane_id // empty' 2>/dev/null <<<"$json")
     ws=$(jq -r '.result.workspace.workspace_id // empty' 2>/dev/null <<<"$json")
     if [ -z "$pane" ]; then
-      revive_failed "$d"; warn "$slug: could not open a workspace to resume its agent in"; return 1
+      warn "$slug: could not open a workspace to resume its agent in"; return 1
     fi
     st_set "$d" PQ_WORKSPACE "$ws"
     st_set "$d" PQ_PANE "$pane"
     where="in a new workspace"
   fi
   # The old session's last hook record (a permission dialog the restart ended,
-  # say) says nothing about this one, and nothing else would ever replace it.
-  rm -f "$(task_home "$d")/agent.json"
+  # say) says nothing about this one, and a resumed Claude with no prompt fires
+  # no hook to replace it: so it is rewritten as idle, unless it already says
+  # idle - the evidence that the agent had answered, which the gate reads. A
+  # nudge sent just before the restart is not waiting to be taken any more.
+  [ "$(agent_event "$d" | cut -f1)" = idle ] \
+    || { mkdir -p "$(task_home "$d")"; printf '{"event":"idle","at":%s}' "$revived_now" > "$(task_home "$d")/agent.json"; }
+  st_clear "$d" PQ_SENT_AT PQ_ENTERS PQ_ENTER_AT PQ_WRAPUP_SINCE
   if ! agent_start "$d" "$pane" "${model:-$PQ_DEFAULT_MODEL}" "${effort:-$PQ_DEFAULT_EFFORT}" --resume "$sid"; then
     # A workspace pq opened for this and could not use is not left behind.
     [ -z "$ws" ] || herdr workspace close "$ws" >/dev/null 2>&1
-    revive_failed "$d"; return 1
+    return 1
   fi
   # This tick's snapshot predates the start: say what is there now, so nothing
   # later in the tick revives it a second time.
@@ -4767,13 +4789,6 @@ agent_revive() {                        # task_dir -> 0 an agent is up again
   msg "$slug: resumed its agent (session $sid) $where"
   return 0
 }
-# Only a revive that did not come up uses a try: a good one is not the thing
-# being bounded.
-revive_failed() {                       # task_dir
-  local tries; tries=$(st "$1" PQ_REVIVES)
-  st_set "$1" PQ_REVIVES "$(( ${tries:-0} + 1 ))"
-}
-
 # The one way pq talks to a task's agent. Prints the error code when there is
 # one. 0 sent, 2 the agent is blocked on a dialog (the prompt was not sent, and
 # will go on the first tick after it is answered), 1 anything else.
@@ -4789,7 +4804,7 @@ agent_prompt() {                        # task_dir text
   code=$(herdr_err "$out")
   if [ -z "$code" ] && { [ "$rc" != 0 ] || [ -z "$out" ]; }; then code="herdr exited $rc with no answer"; fi
   if [ -z "$code" ]; then
-    st_set "$d" PQ_SENT_AT "$sent"; st_clear "$d" PQ_ENTERS PQ_ENTER_AT PQ_REVIVES
+    st_set "$d" PQ_SENT_AT "$sent"; st_clear "$d" PQ_ENTERS PQ_ENTER_AT PQ_REVIVES PQ_REVIVED_AT
     return 0
   fi
   printf '%s' "$code"
@@ -6635,10 +6650,18 @@ review_task() {                         # task_dir dry
         case "$pstate" in idle|done|unknown)
           agent_blocked "$d" && return 0
           [ "$dry" = 1 ] && { msg "would send $slug's resumed agent the review follow-up again"; return 0; }
-          local rrc
-          agent_prompt "$d" "$(cat "$d/gate-prompt.txt")" >/dev/null; rrc=$?
-          [ "$rrc" = 0 ] && { st_set "$d" PQ_REVIEW_RESEND ""; st_set "$d" PQ_REVIEW_PROMPTED "$(now)"
-            msg "$slug: sent its resumed agent the review follow-up again"; }
+          local rcode rrc
+          rcode=$(agent_prompt "$d" "$(cat "$d/gate-prompt.txt")"); rrc=$?
+          case "$rrc" in
+            0) st_set "$d" PQ_REVIEW_RESEND ""; st_set "$d" PQ_REVIEW_PROMPTED "$(now)"; st_set "$d" PQ_REVIEW_WAIT ""
+               # As review_deliver: this tick's snapshot still reads idle.
+               [ -z "$(st "$d" PQ_WRAPUP_SINCE)" ] || st_set "$d" PQ_WRAPUP_SINCE ""
+               msg "$slug: sent its resumed agent the review follow-up again" ;;
+            2) [ "$(st "$d" PQ_REVIEW_WAIT)" = blocked ] || { st_set "$d" PQ_REVIEW_WAIT blocked
+                 msg "$slug: the agent is on a dialog - the review follow-up waits for you to answer it"; } ;;
+            *) [ "$(st "$d" PQ_REVIEW_WAIT)" = error ] || { st_set "$d" PQ_REVIEW_WAIT error
+                 warn "$slug: could not deliver the review follow-up ($rcode) - retrying each tick"; } ;;
+          esac
           return 0 ;;
         esac
       fi
@@ -6648,7 +6671,12 @@ review_task() {                         # task_dir dry
             [ "$dry" = 1 ] && { msg "would resume $slug's agent to finish #$pr"; return 0; }
             # It may have been cut off mid-answer: the last prompt goes again,
             # to the resumed agent, once it reads idle.
-            agent_revive "$d" && [ -s "$d/gate-prompt.txt" ] && st_set "$d" PQ_REVIEW_RESEND 1
+            # Unless its last record already says it had answered: that stays,
+            # and review_answered reads it once the agent is back.
+            local ans="" aev aat gp; gp=$(epoch_of "$(st "$d" PQ_REVIEW_PROMPTED)")
+            IFS=$'\t' read -r aev aat _ <<<"$(agent_event "$d")"
+            [ "$aev" = idle ] && [ -n "$gp" ] && [ "${aat:-0}" -gt "$gp" ] 2>/dev/null && ans=1
+            agent_revive "$d" && [ -z "$ans" ] && [ -s "$d/gate-prompt.txt" ] && st_set "$d" PQ_REVIEW_RESEND 1
             return 0
           fi
           [ "$dry" = 1 ] && return 0
@@ -8235,7 +8263,10 @@ tick_body() {                           # cap dry
         missing|noagent)
           # The conversation is the most to lose here. The resumed agent has no
           # prompt waiting: it reads idle, and the quiet check knocks on it.
-          if [ "$dry" != 1 ] && agent_revivable "$d"; then agent_revive "$d" && continue; fi
+          if agent_revivable "$d"; then
+            [ "$dry" = 1 ] && { msg "would resume $slug's agent"; continue; }
+            agent_revive "$d" && continue
+          fi
           if [ "$pstate" = missing ]; then warn "$slug: its workspace is gone and no PR exists - look at it, then: pq rm $slug"
           else warn "$slug: the agent exited without opening a PR - look at the pane, or: pq rm $slug"; fi ;;
       esac
