@@ -1653,8 +1653,20 @@ plan_effort() {                         # plan_file -> low .. max, or nothing
 # `Hold: <reason>` says the plan must not start until something outside pq has
 # happened - a deploy, a bake check. The first such line with a reason wins; pq
 # release lets it go. Ordering is never a reason: a series already stacks in order.
+#
+# Not read with plan_line: that strips every `*`, `_` and backtick from a value,
+# which is right for a one-word tier and wrong for a reason that names a
+# `deploy_v2`. Only the markers in front of the key and around its colon go.
+# `none`, `no`, `n/a` and `-` say there is no gate, so they are no hold.
 plan_hold() {                           # plan_file -> the reason, or nothing
-  plan_line "$1" hold | awk 'NF { print; exit }'
+  awk '
+    /^[ \t]*(```|~~~)/ { fence = !fence; next }
+    fence { next }
+    { l = $0; sub(/^[ \t>+*_`-]*/, "", l)
+      if (tolower(substr(l, 1, 5)) != "hold:") next
+      v = substr(l, 6); sub(/^[ \t*_`]+/, "", v); sub(/[ \t]+$/, "", v)
+      n = tolower(v); gsub(/[.*_`]/, "", n)
+      if (v != "" && n != "none" && n != "no" && n != "na" && n != "-" && n != "n/a") { print v; exit } }' "$1" 2>/dev/null
 }
 # The value of every `<Key>:` line outside a code fence, in order, emphasis and
 # list markers stripped, the key matched without regard to case. Every one, so a
@@ -1966,7 +1978,7 @@ cmd_add() {
     warn "review: the plan names no Review: tier - its pull request will be labelled for a deep review"
   fi
   [ -n "$dep_say" ] && msg "$dep_say"
-  [ -f "$dir/hold" ] && msg "hold:   $(cat "$dir/hold") - it waits until you run: pq release $(slug_of "$dir")"
+  [ -f "$dir/hold" ] && msg "hold:   $(cat "$dir/hold") - it waits until you pq release it (pq ls shows its name once it is named)"
   msg "added:  new/$(basename "$dir")  ($model, effort $effort) - the next tick names it and queues it"
   repo_base_reset
 }
@@ -3687,6 +3699,9 @@ cmd_release() {
     what="it is still to be named, and then queued"
   else
     local verdict
+    # The verdict needs the forge's answers for its dependencies, as pq after
+    # loads them; with an empty cache every blocker would read unknown.
+    pr_load_all "$(after_list "$d" | awk -F'\t' '{ print $2 "\t" $3 }')"
     IFS=$'\t' read -r verdict _ <<<"$(after_state "$d")"
     case "$verdict" in
       met|stack\ *) what="" ;;

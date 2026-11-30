@@ -10,12 +10,6 @@
 # SC2015: `ok` never fails, so `[ ... ] && ok || bad` is an if/else.
 # SC2016: the backticks in the sample plans are markdown, not a substitution.
 # shellcheck disable=SC2034,SC2015,SC2016
-# second contract names. `wt` and `herdr` are the stubs test/pq-dispatch.sh uses.
-#
-# SC2034: the caches set here are read by the pq sourced below.
-# SC2015: `ok` never fails, so `[ ... ] && ok || bad` is an if/else.
-# SC2016: the backticks in the sample plans are markdown, not a substitution.
-# shellcheck disable=SC2034,SC2015,SC2016
 set -uo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -211,6 +205,26 @@ row "$REPO" tom/parent 50 OPEN "draft"
 out=$(PQ_WIDTH=200 main ls 2>&1)
 hasnt "$out" "held:" "pq ls shows the dependency, not the hold"
 hasnt "$out" "needs you" "and nothing needs you yet"
+
+echo "== the hold reason is kept as written, and none is no hold ==" >&2
+P=$(plan r1.md '# R1\n\n**Hold:** until `deploy_v2` lands on prod_eu\n')
+eq "$(plan_hold "$P")" "until \`deploy_v2\` lands on prod_eu" "underscores and backticks in the reason survive"
+for v in none None n/a N/A no - ; do
+  P=$(plan r2.md "# R2\n\nHold: $v\n")
+  eq "$(plan_hold "$P")" "" "Hold: $v is no hold"
+done
+
+echo "== pq release of a task stacked on a ready parent ==" >&2
+reset_tasks
+git -C "$REPO" update-ref refs/remotes/origin/tom/parent refs/heads/master
+mk_task running 010 parent tom/parent >/dev/null
+B=$(mk_task queue 020 child tom/child)
+printf 'parent\t%s\ttom/parent\n' "$REPO" > "$B/after"
+printf 'until the runbook is done\n' > "$B/hold"
+row "$REPO" tom/parent 50 OPEN ""
+out=$(main release child 2>&1)
+hasnt "$out" "still waits" "a ready parent is nothing to wait for"
+has "$out" "released child - the next tick starts it" "and the release says so"
 
 echo "== pq release ==" >&2
 reset_tasks
