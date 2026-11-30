@@ -96,7 +96,9 @@
 # person's comments reach the agent while it is open, a draft too once its review
 # gate is over, to be answered on GitHub (see "watching a ready pull request"). And a stacked task's agent is asked to move its layer when the one
 # below is rebased, or merges without GitHub restacking it (see "restacking a
-# layer").
+# layer"). An agent that has gone (herdr restarted, the workspace closed) is
+# resumed with its conversation where any of that needs it, instead of the task
+# being handed to you (see "bringing a gone agent back").
 #
 # Once a done task has settled AND been torn down - not on the verdict alone,
 # which would strand its worktree - `pq tick` files it away to `archive/`, keeping only the
@@ -4655,15 +4657,18 @@ agent_name() {                          # slug [suffix]
   printf '%s' "$n"
 }
 
-agent_start() {                         # task_dir pane model effort -> 0 an agent is up in the pane
+# Extra arguments go to Claude ahead of the rest: `--session-id <uuid>` on a
+# dispatch, `--resume <uuid>` when the agent is brought back (agent_revive).
+agent_start() {                         # task_dir pane model effort [claude args...] -> 0 an agent is up in the pane
   local d=$1 pane=$2 model=$3 effort=$4 slug name code rc try
+  shift 4
   slug=$(slug_of "$d")
   for try in 1 2; do
     if [ "$try" = 1 ]; then name=$(agent_name "$slug"); else name=$(agent_name "$slug" "$(date -u +%H%M%S)"); fi
     # Shielded like `wt new`: a Ctrl-C mid-start would otherwise leave a Claude
     # half-launched with nobody to record it.
     shielded herdr_api agent start "$name" --kind claude --pane "$pane" --timeout "$PQ_AGENT_START_MS" \
-      -- --model "$model" --effort "$effort" --settings "$(task_home "$d")/settings.json"
+      -- "$@" --model "$model" --effort "$effort" --settings "$(task_home "$d")/settings.json"
     rc=$?
     code=$(herdr_err "$SHIELDED_OUT")
     if [ -z "$code" ] && { [ "$rc" != 0 ] || [ -z "$SHIELDED_OUT" ]; }; then code="herdr exited $rc with no answer"; fi
@@ -4681,6 +4686,70 @@ agent_start() {                         # task_dir pane model effort -> 0 an age
   return 1
 }
 
+# ── bringing a gone agent back ───────────────────────────────────────────────
+# A herdr restart, a reboot or a closed workspace leaves a task whose agent is
+# gone while its worktree, branch and pull request are fine. Handing that to you
+# loses the conversation; `claude --resume` brings it back whole, its system
+# prompt included. So everywhere pq would hand a task over because "its agent is
+# gone" (the watch, the review gate, the restack) it revives the agent first and
+# prompts it on the next tick, once the pane reads idle. Two tries per need
+# (PQ_REVIVES, cleared when a prompt next lands), then the hand-over as before.
+REVIVES=2
+
+# The implementer's conversation: the one dispatch chose, or - for a task
+# dispatched before that - the newest implementer session in the cost ledger.
+agent_session() {                       # task_dir -> session id, or nothing
+  local d=$1 sid f
+  sid=$(st "$d" PQ_SESSION)
+  if [ -n "$sid" ]; then printf '%s' "$sid"; return 0; fi
+  local best=""
+  for f in "$d"/cost/*.json; do
+    [ -f "$f" ] && [ "$(jq -r '.what // ""' "$f" 2>/dev/null)" = implementer ] || continue
+    if [ -z "$best" ] || [ "$f" -nt "$best" ]; then best=$f; fi
+  done
+  [ -z "$best" ] || basename "$best" .json
+  return 0
+}
+
+# Whether this task's gone agent can be brought back, and has tries left.
+agent_revivable() {                     # task_dir -> 0 yes
+  local d=$1 repo branch wt tries pstate prstate
+  [ -z "$(st "$d" PQ_REAPED)" ] || return 1
+  wt=$(st "$d" PQ_WORKTREE); [ -n "$wt" ] && [ -d "$wt" ] || return 1
+  tries=$(st "$d" PQ_REVIVES); [ "${tries:-0}" -lt "$REVIVES" ] 2>/dev/null || return 1
+  pstate=$(pane_state "$(task_pane "$d")")
+  case "$pstate" in noagent|missing) ;; *) return 1 ;; esac
+  repo=$(hdr "$d/plan.md" repo); branch=$(hdr "$d/plan.md" branch)
+  prstate=$(pr_get "$repo" "$branch" | cut -f2)
+  case "$prstate" in MERGED|CLOSED) return 1 ;; esac
+  [ -n "$(agent_session "$d")" ]
+}
+
+# Start the agent again in its own pane, or in a new workspace on its worktree
+# when the workspace is gone. 0 when herdr has an agent up; the caller prompts it
+# on the next tick. Never dies.
+agent_revive() {                        # task_dir -> 0 an agent is up again
+  local d=$1 slug pane pstate sid wt model effort tries where json
+  agent_revivable "$d" || return 1
+  slug=$(slug_of "$d"); sid=$(agent_session "$d"); wt=$(st "$d" PQ_WORKTREE)
+  model=$(hdr "$d/plan.md" model); effort=$(hdr "$d/plan.md" effort)
+  tries=$(st "$d" PQ_REVIVES); st_set "$d" PQ_REVIVES "$(( ${tries:-0} + 1 ))"
+  pane=$(task_pane "$d"); pstate=$(pane_state "$pane")
+  where="in its pane"
+  if [ "$pstate" = missing ]; then
+    shielded herdr_api workspace create --cwd "$wt" --label "$slug" --no-focus
+    json=$SHIELDED_OUT
+    pane=$(jq -r '.result.root_pane.pane_id // empty' 2>/dev/null <<<"$json")
+    [ -n "$pane" ] || { warn "$slug: could not open a workspace to resume its agent in"; return 1; }
+    st_set "$d" PQ_WORKSPACE "$(jq -r '.result.workspace.workspace_id // ""' <<<"$json")"
+    st_set "$d" PQ_PANE "$pane"
+    where="in a new workspace"
+  fi
+  agent_start "$d" "$pane" "${model:-$PQ_DEFAULT_MODEL}" "${effort:-$PQ_DEFAULT_EFFORT}" --resume "$sid" || return 1
+  msg "$slug: resumed $slug's agent (session $sid) $where"
+  return 0
+}
+
 # The one way pq talks to a task's agent. Prints the error code when there is
 # one. 0 sent, 2 the agent is blocked on a dialog (the prompt was not sent, and
 # will go on the first tick after it is answered), 1 anything else.
@@ -4696,7 +4765,7 @@ agent_prompt() {                        # task_dir text
   code=$(herdr_err "$out")
   if [ -z "$code" ] && { [ "$rc" != 0 ] || [ -z "$out" ]; }; then code="herdr exited $rc with no answer"; fi
   if [ -z "$code" ]; then
-    st_set "$d" PQ_SENT_AT "$sent"; st_clear "$d" PQ_ENTERS PQ_ENTER_AT
+    st_set "$d" PQ_SENT_AT "$sent"; st_clear "$d" PQ_ENTERS PQ_ENTER_AT PQ_REVIVES
     return 0
   fi
   printf '%s' "$code"
@@ -4872,7 +4941,15 @@ dispatch_task() {                       # task_dir  -> 0 launched, 1 failed, 2 w
     [ "$fresh" = 1 ] || pst=$(pane_state "$pane")
     case "$pst" in
       noagent|missing|"")
-        agent_start "$d" "$pane" "${model:-$PQ_DEFAULT_MODEL}" "${effort:-$PQ_DEFAULT_EFFORT}" || return 1 ;;
+        # The session id is chosen here and kept, so a later `--resume` needs no
+        # guessing which conversation was the implementer's.
+        local sid; sid=$(uuidgen 2>/dev/null | tr '[:upper:]' '[:lower:]')
+        if [ -n "$sid" ]; then
+          st_set "$d" PQ_SESSION "$sid"
+          agent_start "$d" "$pane" "${model:-$PQ_DEFAULT_MODEL}" "${effort:-$PQ_DEFAULT_EFFORT}" --session-id "$sid" || return 1
+        else
+          agent_start "$d" "$pane" "${model:-$PQ_DEFAULT_MODEL}" "${effort:-$PQ_DEFAULT_EFFORT}" || return 1
+        fi ;;
       *) msg "$(slug_of "$d"): an agent is already in $pane - not starting another" ;;
     esac
     st_set "$d" PQ_STARTED "$(now)"
@@ -5222,7 +5299,12 @@ stack_restack() {                       # task_dir dry onto fp own pnum [onto_sh
   pstate=$(pane_state "$(task_pane "$d")")
   local handover="" tries
   tries=$(st "$d" PQ_STACK_FIXES); tries=${tries:-0}
-  case "$pstate" in noagent|missing) handover="its agent is gone" ;; esac
+  case "$pstate" in noagent|missing)
+    if agent_revivable "$d"; then
+      [ "$dry" = 1 ] && { msg "would resume $slug's agent - $word"; return 0; }
+      agent_revive "$d"; return 0
+    fi
+    handover="its agent is gone" ;; esac
   if [ -z "$handover" ]; then
     if [ "$(st "$d" PQ_STACK_FP)" = "$fp" ]; then handover="its agent looked and left it as it was"
     elif [ "$tries" -ge "$STACK_FIXES" ]; then handover="its agent has had $tries goes at restacking it"; fi
@@ -6453,6 +6535,10 @@ review_task() {                         # task_dir dry
           # A report review still to finish is let finish: its report lands
           # on the pull request, which is where you will be resolving it now.
           reports_busy "$d" && return 0
+          if agent_revivable "$d"; then
+            [ "$dry" = 1 ] && { msg "would resume $slug's agent to resolve the review of #$pr"; return 0; }
+            agent_revive "$d"; return 0
+          fi
           [ "$dry" = 1 ] && { msg "would mark $slug's review lapsed - its agent is gone"; return 0; }
           st_set "$d" PQ_REVIEW lapsed; st_set "$d" PQ_REVIEW_WHY noagent
           warn "$slug: review posted on #$pr, but its agent is gone - resolve the comments yourself and mark it ready"
@@ -6525,6 +6611,13 @@ review_task() {                         # task_dir dry
       fi
       case "$pstate" in
         noagent|missing)
+          if agent_revivable "$d"; then
+            [ "$dry" = 1 ] && { msg "would resume $slug's agent to finish #$pr"; return 0; }
+            # Back to `posted`, so the follow-up goes again, to the resumed
+            # agent, on the next tick - it may have been cut off mid-answer.
+            agent_revive "$d" && st_set "$d" PQ_REVIEW posted
+            return 0
+          fi
           [ "$dry" = 1 ] && return 0
           st_set "$d" PQ_REVIEW lapsed; st_set "$d" PQ_REVIEW_WHY noagent
           warn "$slug: #$pr is still a draft and its agent is gone - look at it" ;;
@@ -7242,7 +7335,13 @@ watch_task() {                          # task_dir dry
   local handover="" key tries
   key=$(printf 'PQ_WATCH_%s' "$(tr '[:lower:]' '[:upper:]' <<<"$need")")
   tries=$(st "$d" PQ_WATCH_FIXES); tries=${tries:-0}
-  case "$pstate" in noagent|missing) handover="its agent is gone" ;; esac
+  case "$pstate" in noagent|missing)
+    # Brought back first; its prompt goes on a later tick, once it reads idle.
+    if agent_revivable "$d"; then
+      [ "$dry" = 1 ] && { msg "would resume $slug's agent - $slug's #$pr needs it"; return 0; }
+      agent_revive "$d"; return 0
+    fi
+    handover="its agent is gone" ;; esac
   if [ -z "$handover" ] && [ "$need" != review ]; then
     if [ "$(st "$d" "$key")" = "$fp" ]; then handover="its agent looked and left it as it was"
     elif [ "$tries" -ge "$WATCH_FIXES" ]; then handover="its agent has had $tries goes at fixing it"; fi
