@@ -20,10 +20,13 @@
 #                        and, for a plan built from a design that names no file on disk,
 #                        the design file the implementer builds to - and then it is
 #                        done. The next tick names it and queues it (see "naming")
+#   pq submit <manifest> queue a planning session's whole series from its manifest, in order; asks nothing,
+#                        validates first, never queues an entry twice (what `/queue` runs)
 #   pq evidence [task]   publish a task's screenshots to the pq-evidence branch; prints the markdown to paste
 #   pq after <task>      what a task builds on or waits for, and where that stands
 #   pq after <task> T    set it, for a task already in the queue - replacing any
 #   pq after <task> --clear   drop it
+#   pq release <task>    let a held task go - one whose plan says `Hold: <reason>`
 #   pq ls                every task, its state, what it is waiting on, and what it has cost
 #   pq ls --all           also show archive/ - settled history pq no longer walks
 #   pq rm <task>         drop a task (never touches a worktree or a branch)
@@ -89,11 +92,14 @@
 # against the draft in the background - and a `/security-review` beside it when
 # the plan asks for one - and prompts the implementer to resolve what they found
 # and mark the pull request ready - see the `review gate` section. Once it is
-# ready, the pull request is still watched: a conflict, failed CI or a person's
-# review feedback gets the agent prompted again (see "watching a ready pull
-# request"). And a stacked task's agent is asked to move its layer when the one
+# ready, the pull request is still watched - a conflict or failed CI - and a
+# person's comments reach the agent while it is open, a draft too once its review
+# gate is over, to be answered on GitHub (see "watching a ready pull request"). And a stacked task's agent is asked to move its layer when the one
 # below is rebased, or merges without GitHub restacking it (see "restacking a
-# layer").
+# layer"). An agent that has gone (herdr restarted, the workspace closed) is
+# resumed with its conversation where any of that needs it, instead of the task
+# being handed to you (see "bringing a gone agent back"), a task still short of
+# its pull request included.
 #
 # Once a done task has settled AND been torn down - not on the verdict alone,
 # which would strand its worktree - `pq tick` files it away to `archive/`, keeping only the
@@ -121,6 +127,8 @@
 #                      `kind: design` likewise, only for a design plan - see plan_kind;
 #                      `branch:`, `intent:` and `security:` are absent until it is named)
 #          after       its dependency, one line, TSV  label <TAB> repo <TAB> branch
+#          hold        the reason, one line, from the plan's `Hold: <reason>` - see plan_hold;
+#                      fill skips the task until `pq release` removes it
 #          after.new   only in new/: a dependency that had no name yet when it was added,
 #                      by its task stamp - see "naming"
 #          state.env   KEY=VALUE runtime facts, written as dispatch progresses
@@ -240,7 +248,7 @@ PQ_STUCK_RE='^(\[stuck\]|stuck:)'
 # Paths that a trap has to clean up must be globals: an EXIT trap runs after the
 # function has returned, so a `local` it referenced is already out of scope - and
 # under `set -u` that turns the cleanup into an "unbound variable" error instead.
-PQ_STAGING=""; PQ_LOCK=""
+PQ_LOCK=""
 
 # A tick's one-line verdict. `pq tick` prints it directly; `pq run` collects it
 # instead, so it can drop a summary identical to the previous one and leave a log
@@ -251,7 +259,8 @@ summary() { PQ_SUMMARY=$*; [ "$PQ_RUN" = 1 ] || printf 'pq: %s\n' "$*" >&2; }
 msg()  { printf 'pq: %s\n' "$*" >&2; }
 # Amber and rose, unless NO_COLOR is set (https://no-color.org).
 warn() { if [ -n "${NO_COLOR:-}" ]; then msg "$*"; else printf '\033[38;2;246;193;119mpq: %s\033[0m\n' "$*" >&2; fi; }
-die()  { if [ -n "${NO_COLOR:-}" ]; then msg "$*"; else printf '\033[38;2;235;111;146mpq: %s\033[0m\n' "$*" >&2; fi; exit 1; }
+err()  { if [ -n "${NO_COLOR:-}" ]; then msg "$*"; else printf '\033[38;2;235;111;146mpq: %s\033[0m\n' "$*" >&2; fi; }
+die()  { err "$*"; exit 1; }
 
 # `tasks` is not a state and nothing walks it - see task_link.
 for d in $STATES tasks; do mkdir -p "$PQ_HOME/$d"; done
@@ -298,6 +307,15 @@ st_set() {                              # task_dir key value
 }
 now() { date -u '+%Y-%m-%dT%H:%M:%SZ'; }
 epoch() { date -u '+%s'; }
+# Every comment an agent posts on GitHub ends with this, on a line of its own, and
+# pq's own posts carry it too: the author's account is shared by the agents, pq's
+# reports and Tom, so the marker is what tells his comments from theirs (see the
+# watch). agent_mark_sentence is the one line every prompt that leads to a post
+# adds, for agents dispatched before the contract said so.
+PQ_AGENT_MARK='<!-- pq:agent -->'
+agent_mark_sentence() {
+  printf ' End every comment or reply you post on GitHub with %s on a line of its own; a comment without it from the pull request author account is Tom, and is answered like any reviewer comment.' "$PQ_AGENT_MARK"
+}
 # One of pq's own ISO stamps back to epoch seconds, or nothing when it cannot be
 # parsed. BSD `date` only, like every other date call in this file: `-j` (do not
 # set the clock) and `-f` (input format) are not GNU flags, and pq is a darwin
@@ -947,7 +965,10 @@ added_plans() {                         # -> one source path per line
 # path, looked up rather than grepped, so one path never hides another it is a
 # prefix of.
 unadded_plans() {                       # epoch<TAB>path on stdin -> the same rows, fewer
-  ADDED=$(added_plans) awk -F'\t' '
+  # Also every path a manifest names (see `submit`): a runbook, an index plan
+  # or an entry that failed validation is never offered. added_plans stays on
+  # real tasks, or every manifest entry would read as already added.
+  ADDED=$(added_plans; series_paths) awk -F'\t' '
     BEGIN { n = split(ENVIRON["ADDED"], a, "\n"); for (i = 1; i <= n; i++) added[a[i]] = 1 }
     !($2 in added)'
 }
@@ -1631,6 +1652,45 @@ plan_kind() {                           # plan_file -> design, or nothing
 plan_budget() {                         # plan_file -> a whole number, or nothing
   plan_line "$1" budget | awk 'match($0, /[0-9][0-9,]*/) { v = substr($0, RSTART, RLENGTH); gsub(/,/, "", v); print v + 0; exit }'
 }
+# What the planner suggests for how the task runs, on lines of their own the same
+# way (see AGENTS.md); the wizard starts on them, so Enter takes the suggestion.
+#
+#   Model: sonnet | opus | fable
+#   Effort: low | medium | high | xhigh | max
+#
+# A value that is not one of those is no suggestion.
+plan_model() {                          # plan_file -> sonnet | opus | fable, or nothing
+  plan_line "$1" model | awk '{ v = tolower($1); sub(/[^a-z].*/, "", v) }
+                                v == "sonnet" || v == "opus" || v == "fable" { print v; exit }'
+}
+plan_effort() {                         # plan_file -> low .. max, or nothing
+  plan_line "$1" effort | awk '{ v = tolower($1); sub(/[^a-z].*/, "", v) }
+                                 v == "low" || v == "medium" || v == "high" || v == "xhigh" || v == "max" { print v; exit }'
+}
+# `Hold: <reason>` says the plan must not start until something outside pq has
+# happened - a deploy, a bake check. The first such line with a reason wins; pq
+# release lets it go. Ordering is never a reason: a series already stacks in order.
+#
+# Not read with plan_line: that strips every `*`, `_` and backtick from a value,
+# which is right for a one-word tier and wrong for a reason that names a
+# `deploy_v2`. Only the markers in front of the key and around its colon go.
+# A value that opens with `none`, `no`, `n/a` or `-` says there is no gate, so it
+# is no hold, whatever explanation follows.
+plan_hold() {                           # plan_file -> the reason, or nothing
+  awk '
+    /^[ \t]*(```|~~~)/ { fence = !fence; next }
+    fence { next }
+    { l = $0; sub(/^[ \t>+-]*/, "", l)
+      emph = (l ~ /^[*_]/)
+      sub(/^[*_`]*/, "", l)
+      if (tolower(l) !~ /^hold[*_`]*[ \t]*:/) next
+      sub(/^[^:]*:/, "", l)
+      sub(/^[ \t]*[*_]*[ \t]*/, "", l)
+      sub(/[ \t]+$/, "", l)
+      if (emph) sub(/[*_]+$/, "", l)
+      split(l, w, /[ \t]+/); n = tolower(w[1]); gsub(/[.*_`]/, "", n)
+      if (l != "" && n != "none" && n != "no" && n != "na" && n != "-" && n != "n/a") { print l; exit } }' "$1" 2>/dev/null
+}
 # The value of every `<Key>:` line outside a code fence, in order, emphasis and
 # list markers stripped, the key matched without regard to case. Every one, so a
 # prose line that happens to open with the key does not hide the real one after it.
@@ -1660,8 +1720,175 @@ design_copy() {                         # src dest_dir
   cp "$1" "$dest"
 }
 
+# What a task built on others says about it, for the line `pq add` prints: the
+# last of the picks, said the way the tick will treat it.
+dep_say_of() {                          # repo after_vals -> one line, or nothing
+  local repo=$1 av b say=""
+  while IFS= read -r av; do
+    [ -n "$av" ] || continue
+    b=$(task_by_stamp "$av") || continue
+    if [ "$(task_kind "$b")" = design ]; then
+      say="after:  $(slug_of "$b") (design) - starts from $(local_base "$repo") once its pull request merges"
+    elif [ "$(hdr "$b/plan.md" repo)" = "$repo" ]; then
+      say="on:     $(slug_of "$b") - starts when its pull request is ready for review"
+    else
+      say="after:  $(slug_of "$b") ($(basename "$(hdr "$b/plan.md" repo)")) - starts once it merges"
+    fi
+  done <<<"$2"
+  [ -z "$say" ] || printf '%s' "$say"
+}
+
+# Everything that turns a plan into a task in new/, with nobody to ask: the plan,
+# the repo, the model and effort, the design paths and the stamps of what it
+# builds on, newline-joined, all as arguments. The wizard (`pq add`) and the
+# manifest (`pq submit`, planned) both end here.
+#
+# Prints the new task's directory. On any failure it says why on stderr, leaves
+# nothing in new/ and no staging directory, and returns 1 - it never exits the
+# caller, which is a tick or a loop of them.
+task_stage() {                          # plan repo model effort design_paths after_stamps
+  local plan=$1 repo=$2 model=$3 effort=$4 design_vals=$5 after_vals=$6
+  [ -f "$plan" ] || { err "no such plan: $plan"; return 1; }
+
+  # The design set: what the plan's text names and exists on disk, with what the
+  # caller gave.
+  local detected; detected=$(design_mentions "$plan")
+  [ -n "$detected" ] && design_vals="${design_vals}"$'\n'"${detected}"$'\n'
+  # The claude.ai links of that design, joined like the `design:` header - a
+  # link holds no comma. Written only beside a design set: a link is where the
+  # design in design/ was reviewed, and with no design/ there is nothing for it
+  # to stand beside.
+  local artifact_hdr; artifact_hdr=$(design_links "$plan" | paste -sd, - | sed 's/,/, /g')
+  # What the plan says about its review, read here and never asked: a plan
+  # without a tier is reviewed as deep, and the add says so (see "review tier").
+  # The header is written either way - `none` for no tier - because its absence is
+  # what marks a task added before tiers existed, which tier_task leaves alone.
+  local review_hdr budget_hdr
+  review_hdr=$(plan_review "$plan"); budget_hdr=$(plan_budget "$plan")
+  # A design plan says so too (see plan_kind), read the same way. Its pull request
+  # is the screenshots of its previews, so with no tier of its own it is visual
+  # rather than deep.
+  local kind_hdr; kind_hdr=$(plan_kind "$plan")
+  [ "$kind_hdr" = design ] && [ -z "$review_hdr" ] && review_hdr=visual
+  local hold_why; hold_why=$(plan_hold "$plan")
+
+  # The design set, resolved: every path exists, no two share a basename (they
+  # land in one design/ directory), and the header carries the basenames joined
+  # with ", " - which is why a comma in a filename is refused rather than
+  # written into a list it would then be read out of wrongly.
+  local design_files="" design_names="" design_hdr="" dfile dbase
+  while IFS= read -r dfile; do
+    [ -n "$dfile" ] || continue
+    dfile=$(design_expand "$dfile")
+    [ -f "$dfile" ] || { err "no such design file: $dfile"; return 1; }
+    dbase=$(basename "$dfile")
+    case "$dbase" in *,*) err "design filename contains a comma, which the design: header cannot carry: $dbase"; return 1 ;; esac
+    case $'\n'"$design_files" in *$'\n'"$dfile"$'\n'*) continue ;; esac
+    case $'\n'"$design_names" in *$'\n'"$dbase"$'\n'*) err "two design files share the name '$dbase' - rename one: $dfile"; return 1 ;; esac
+    design_files="$design_files$dfile"$'\n'
+    design_names="$design_names$dbase"$'\n'
+    design_hdr="${design_hdr:+$design_hdr, }$dbase"
+  done <<<"$design_vals"
+
+  # The dependency picked, as it is NOW, found by its stamp - a tick may have
+  # named it while the list was on screen. One with a branch resolves to its
+  # (label, repo, branch) here, before anything is written, so the dependency
+  # survives `pq rm` of it, its ageing out of done/, and its slug being reused
+  # (see "after: blockers"). One still in new/ has no branch to resolve to yet,
+  # and is held by its stamp in after.new until this task is named; so is the
+  # check for a cycle, which only the name can close (see "naming").
+  local after_lines="" after_new="" av b
+  while IFS= read -r av; do
+    [ -n "$av" ] || continue
+    b=$(task_by_stamp "$av") || { err "a task it builds on (stamp $av) no longer exists - nothing was added"; return 1; }
+    if [ "$(state_of "$b")" = new ]; then
+      after_new="$after_new$av"$'\n'
+    else
+      # The explicit $'\n' matters: command substitution strips ALL trailing
+      # newlines, so without it a single-blocker add would write an `after` file
+      # with none - and `while read` silently skips a final line that has no
+      # trailing newline, so after_state would read the file as empty and the
+      # blocker would never gate anything.
+      after_lines="${after_lines}$(after_line "$(slug_of "$b")" "$(hdr "$b/plan.md" repo)" "$(hdr "$b/plan.md" branch)" "$(task_kind "$b")")"$'\n'
+    fi
+  done <<<"$after_vals"
+
+  # The picker left out every plan already added, but a wizard can sit open for
+  # as long as you take to answer it, and a second add can add this same plan in
+  # that time. Asked again here, as the dependency is above, before anything is
+  # written.
+  grep -qFx -- "$plan" <<<"$(added_plans)" \
+    && { err "this plan has already been added - nothing was added"; return 1; }
+
+  # Allocated here, immediately before the directory is built - not earlier - so
+  # the stamp records when the task actually landed, not when the add began.
+  # Naming keeps it, so it is also where the task will sit in the queue.
+  local stamp; stamp=$(next_stamp)
+  local dir; dir="$PQ_HOME/new/$(task_name "$stamp" "$(title_slug "$plan")")"
+  [ -e "$dir" ] && { err "a task already exists at new/$(basename "$dir")"; return 1; }
+
+  # Build the task somewhere no tick can see, then move it into place. A task
+  # directory with no plan.md would be listed by `pq ls` as a blank row, matched by
+  # `find_task`, and named unattended with an empty `repo`. Assembling out of sight
+  # means a failed or interrupted add leaves nothing behind rather than something
+  # half-formed. Removed on every path it returns from, so no trap is needed; a kill mid-stage
+  # leaves `.add.<pid>` for the tick's sweep_stray.
+  local stage="$PQ_HOME/.add.$$"
+  rm -rf "$stage"
+  mkdir -p "$stage" || { err "could not create $stage"; return 1; }
+  # COPY, never move: ~/.claude/plans is Claude Code's directory and it prunes it,
+  # so the original is not ours to consume. `source` keeps the trail back.
+  #
+  # `branch:`, `intent:` and `security:` are naming's to write, each in its place
+  # among these: after `repo:`, after `effort:`, and before `model:` - where a
+  # plan that asks for a security review carries the key, which is what
+  # reconcile reads to open the security reviewer's ladder.
+  {
+    printf -- '---\n'
+    printf 'repo:     %s\n'   "$repo"
+    # Only for a design plan, like `design:` below: every other task keeps the
+    # header it always had.
+    [ -n "$kind_hdr" ] && printf 'kind:     %s\n' "$kind_hdr"
+    # Omitted entirely when unset rather than written empty - written only when
+    # there is a design set, so every task without one keeps the header it
+    # always had.
+    [ -n "$design_hdr" ] && printf 'design:   %s\n' "$design_hdr"
+    [ -n "$design_hdr" ] && [ -n "$artifact_hdr" ] && printf 'artifact: %s\n' "$artifact_hdr"
+    # The review tier always, `none` when the plan names none (see above); the
+    # budget only when the plan states one.
+    printf 'review:   %s\n' "${review_hdr:-none}"
+    [ -n "$budget_hdr" ] && printf 'budget:   %s\n' "$budget_hdr"
+    printf 'model:    %s\n'   "$model"
+    printf 'effort:   %s\n'   "$effort"
+    printf 'source:   %s\n'   "$plan"
+    printf 'added:    %s\n'   "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+    printf -- '---\n\n'
+    cat "$plan"
+  } > "$stage/plan.md" || { rm -rf "$stage"; err "could not write the task's plan.md"; return 1; }
+  [ -s "$stage/plan.md" ] || { rm -rf "$stage"; err "wrote an empty plan.md - refusing to queue it"; return 1; }
+  # Written to staging, not to $dir afterwards - the same reason plan.md is
+  # built here: a task with a plan but no `after` is exactly the kind of
+  # half-formed state this staging dance exists to rule out.
+  if [ -n "$after_lines" ]; then printf '%s' "$after_lines" > "$stage/after" || { rm -rf "$stage"; err "could not write the task's after"; return 1; }; fi
+  if [ -n "$after_new" ]; then printf '%s' "$after_new" > "$stage/after.new" || { rm -rf "$stage"; err "could not write the task's after.new"; return 1; }; fi
+  # A hold is intent edited before dispatch, like `after`: a file, so it is
+  # neither plan.md nor state.env, and `pq release` is the one thing that drops it.
+  if [ -n "$hold_why" ]; then printf '%s\n' "$hold_why" > "$stage/hold" || { rm -rf "$stage"; err "could not write the task's hold"; return 1; }; fi
+  # The design files too, and for the same reason: the header names them, so a
+  # task must never land with a `design:` line and an empty design/.
+  if [ -n "$design_files" ]; then
+    mkdir -p "$stage/design" || { rm -rf "$stage"; err "could not create the task's design/"; return 1; }
+    while IFS= read -r dfile; do
+      [ -n "$dfile" ] || continue
+      design_copy "$dfile" "$stage/design" || { rm -rf "$stage"; err "could not copy the design file $dfile"; return 1; }
+    done <<<"$design_files"
+  fi
+  mv "$stage" "$dir" || { rm -rf "$stage"; err "could not move the new task into new/"; return 1; }
+  printf '%s\n' "$dir"
+}
+
 # The questions that shape how a task runs, asked once pick_plan has chosen a
-# plan. `model`, `effort`, `after_vals` and the `design_*` variables are
+# plan. `plan`, `model`, `effort`, `after_vals` and the `design_*` variables are
 # cmd_add's own locals, reached the same way pick_after reaches `after_vals`,
 # through bash's dynamic scope - so this function must never declare any of them
 # `local`. The `${x:-}` defaults are for the tests' wrappers, which declare only
@@ -1673,8 +1900,12 @@ add_wizard() {
   # Which model and how hard it thinks. The three models are the ones worth
   # choosing between for a queued task, and the effort levels are the ones
   # `claude --effort` takes; each starts on its default, so Enter takes it.
-  model=$(ui_choose --header "which model?" --selected "$PQ_DEFAULT_MODEL" sonnet opus fable) || die "cancelled"
-  effort=$(ui_choose --header "what effort?" --selected "$PQ_DEFAULT_EFFORT" low medium high xhigh max) || die "cancelled"
+  # The plan's own suggestion (plan_model, plan_effort) comes first, then the
+  # defaults; `plan` is cmd_add's, reached by dynamic scope.
+  local suggested_model suggested_effort
+  suggested_model=$(plan_model "${plan:-}"); suggested_effort=$(plan_effort "${plan:-}")
+  model=$(ui_choose --header "which model?" --selected "${suggested_model:-$PQ_DEFAULT_MODEL}" sonnet opus fable) || die "cancelled"
+  effort=$(ui_choose --header "what effort?" --selected "${suggested_effort:-$PQ_DEFAULT_EFFORT}" low medium high xhigh max) || die "cancelled"
   # A plan that reads as built from a design, with no design file found, is the
   # one input the implementer cannot do without - so it is asked for once, here,
   # where the person who has the file is at the keyboard. Esc goes without,
@@ -1708,7 +1939,7 @@ cmd_add() {
   local after_vals=""
   # The design set: paths, newline-joined like every other repeatable option,
   # gathered from the plan's own text (design_mentions) and from the wizard,
-  # then validated and copied in one place below. `design_hinted` is whether the
+  # then validated and copied by task_stage. `design_hinted` is whether the
   # plan reads as built from a design at all - what decides whether an empty set
   # earns a question.
   local design_vals="" design_hinted=0
@@ -1741,149 +1972,25 @@ cmd_add() {
 
   # The design set, before the wizard: what the plan's text names and exists on
   # disk. Whether the plan reads as built from a design at all is what the
-  # wizard's question turns on.
+  # wizard's question turns on. task_stage reads the plan's mentions again for
+  # itself, so a caller with no wizard gets the same set.
   design_hinted "$plan" && design_hinted=1
   local detected; detected=$(design_mentions "$plan")
   [ -n "$detected" ] && design_vals="${design_vals}${detected}"$'\n'
-  # The claude.ai links of that design, joined like the `design:` header - a
-  # link holds no comma. Written only beside a design set: a link is where the
-  # design in design/ was reviewed, and with no design/ there is nothing for it
-  # to stand beside.
-  local artifact_hdr; artifact_hdr=$(design_links "$plan" | paste -sd, - | sed 's/,/, /g')
-  # What the plan says about its review, read here and never asked: a plan
-  # without a tier is reviewed as deep, and the add says so (see "review tier").
-  # The header is written either way - `none` for no tier - because its absence is
-  # what marks a task added before tiers existed, which tier_task leaves alone.
-  local review_hdr budget_hdr
-  review_hdr=$(plan_review "$plan"); budget_hdr=$(plan_budget "$plan")
-  # A design plan says so too (see plan_kind), read the same way. Its pull request
-  # is the screenshots of its previews, so with no tier of its own it is visual
-  # rather than deep, and the add says where that came from.
-  local kind_hdr review_said=""
-  kind_hdr=$(plan_kind "$plan")
-  if [ "$kind_hdr" = design ] && [ -z "$review_hdr" ]; then
-    review_hdr=visual; review_said=" (a design plan that names no tier)"
-  fi
 
   add_wizard
 
-  # The design set, resolved: every path exists, no two share a basename (they
-  # land in one design/ directory), and the header carries the basenames joined
-  # with ", " - which is why a comma in a filename is refused rather than
-  # written into a list it would then be read out of wrongly.
-  local design_files="" design_names="" design_hdr="" dfile dbase
-  while IFS= read -r dfile; do
-    [ -n "$dfile" ] || continue
-    dfile=$(design_expand "$dfile")
-    [ -f "$dfile" ] || die "no such design file: $dfile"
-    dbase=$(basename "$dfile")
-    case "$dbase" in *,*) die "design filename contains a comma, which the design: header cannot carry: $dbase" ;; esac
-    case $'\n'"$design_files" in *$'\n'"$dfile"$'\n'*) continue ;; esac
-    case $'\n'"$design_names" in *$'\n'"$dbase"$'\n'*) die "two design files share the name '$dbase' - rename one: $dfile" ;; esac
-    design_files="$design_files$dfile"$'\n'
-    design_names="$design_names$dbase"$'\n'
-    design_hdr="${design_hdr:+$design_hdr, }$dbase"
-  done <<<"$design_vals"
+  local dir; dir=$(task_stage "$plan" "$repo" "$model" "$effort" "$design_vals" "$after_vals") || exit 1
 
-  # The dependency picked, as it is NOW, found by its stamp - a tick may have
-  # named it while the list was on screen. One with a branch resolves to its
-  # (label, repo, branch) here, before anything is written, so the dependency
-  # survives `pq rm` of it, its ageing out of done/, and its slug being reused
-  # (see "after: blockers"). One still in new/ has no branch to resolve to yet,
-  # and is held by its stamp in after.new until this task is named; so is the
-  # check for a cycle, which only the name can close (see "naming").
-  local after_lines="" after_new="" av b dep_say=""
-  while IFS= read -r av; do
-    [ -n "$av" ] || continue
-    b=$(task_by_stamp "$av") || die "the task you picked to build on has been removed since - nothing was added"
-    if [ "$(task_kind "$b")" = design ]; then
-      dep_say="after:  $(slug_of "$b") (design) - starts from $(local_base "$repo") once its pull request merges"
-    elif [ "$(hdr "$b/plan.md" repo)" = "$repo" ]; then
-      dep_say="on:     $(slug_of "$b") - starts when its pull request is ready for review"
-    else
-      dep_say="after:  $(slug_of "$b") ($(basename "$(hdr "$b/plan.md" repo)")) - starts once it merges"
-    fi
-    if [ "$(state_of "$b")" = new ]; then
-      after_new="$after_new$av"$'\n'
-    else
-      # The explicit $'\n' matters: command substitution strips ALL trailing
-      # newlines, so without it a single-blocker add would write an `after` file
-      # with none - and `while read` silently skips a final line that has no
-      # trailing newline, so after_state would read the file as empty and the
-      # blocker would never gate anything.
-      after_lines="${after_lines}$(after_line "$(slug_of "$b")" "$(hdr "$b/plan.md" repo)" "$(hdr "$b/plan.md" branch)" "$(task_kind "$b")")"$'\n'
-    fi
-  done <<<"$after_vals"
-
-  # The picker left out every plan already added, but the wizard can sit open for
-  # as long as you take to answer it, and a second `pq add` can add this same plan
-  # in that time. Asked again here, as the dependency is above, before anything
-  # is written.
-  grep -qFx -- "$plan" <<<"$(added_plans)" \
-    && die "this plan was added while you were answering - nothing was added"
-
-  # Allocated here, immediately before the directory is built - not earlier,
-  # alongside the rest of the parse - so the stamp records when the task
-  # actually landed, not when the command started and the wizard began asking.
-  # Naming keeps it, so it is also where the task will sit in the queue.
-  local stamp; stamp=$(next_stamp)
-  local dir; dir="$PQ_HOME/new/$(task_name "$stamp" "$(title_slug "$plan")")"
-  [ -e "$dir" ] && die "a task already exists at new/$(basename "$dir")"
-
-  # Build the task somewhere no tick can see, then move it into place. A task
-  # directory with no plan.md would be listed by `pq ls` as a blank row, matched by
-  # `find_task`, and named unattended with an empty `repo`. Assembling out of sight
-  # means a failed or interrupted add leaves nothing behind rather than something
-  # half-formed.
-  PQ_STAGING="$PQ_HOME/.add.$$"
-  rm -rf "$PQ_STAGING"; mkdir -p "$PQ_STAGING" || die "could not create $PQ_STAGING"
-  trap 'rm -rf "$PQ_STAGING"' EXIT
-  # COPY, never move: ~/.claude/plans is Claude Code's directory and it prunes it,
-  # so the original is not ours to consume. `source` keeps the trail back.
-  #
-  # `branch:`, `intent:` and `security:` are naming's to write, each in its place
-  # among these: after `repo:`, after `effort:`, and before `model:` - where a
-  # plan that asks for a security review carries the key, which is what
-  # reconcile reads to open the security reviewer's ladder.
-  {
-    printf -- '---\n'
-    printf 'repo:     %s\n'   "$repo"
-    # Only for a design plan, like `design:` below: every other task keeps the
-    # header it always had.
-    [ -n "$kind_hdr" ] && printf 'kind:     %s\n' "$kind_hdr"
-    # Omitted entirely when unset rather than written empty - written only when
-    # there is a design set, so every task without one keeps the header it
-    # always had.
-    [ -n "$design_hdr" ] && printf 'design:   %s\n' "$design_hdr"
-    [ -n "$design_hdr" ] && [ -n "$artifact_hdr" ] && printf 'artifact: %s\n' "$artifact_hdr"
-    # The review tier always, `none` when the plan names none (see above); the
-    # budget only when the plan states one.
-    printf 'review:   %s\n' "${review_hdr:-none}"
-    [ -n "$budget_hdr" ] && printf 'budget:   %s\n' "$budget_hdr"
-    printf 'model:    %s\n'   "$model"
-    printf 'effort:   %s\n'   "$effort"
-    printf 'source:   %s\n'   "$plan"
-    printf 'added:    %s\n'   "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-    printf -- '---\n\n'
-    cat "$plan"
-  } > "$PQ_STAGING/plan.md" || die "could not write the task's plan.md"
-  [ -s "$PQ_STAGING/plan.md" ] || die "wrote an empty plan.md - refusing to queue it"
-  # Written to staging, not to $dir afterwards - the same reason plan.md is
-  # built here: a task with a plan but no `after` is exactly the kind of
-  # half-formed state this staging dance exists to rule out.
-  [ -n "$after_lines" ] && printf '%s' "$after_lines" > "$PQ_STAGING/after"
-  [ -n "$after_new" ] && printf '%s' "$after_new" > "$PQ_STAGING/after.new"
-  # The design files too, and for the same reason: the header names them, so a
-  # task must never land with a `design:` line and an empty design/.
-  if [ -n "$design_files" ]; then
-    mkdir -p "$PQ_STAGING/design" || die "could not create the task's design/"
-    while IFS= read -r dfile; do
-      [ -n "$dfile" ] || continue
-      design_copy "$dfile" "$PQ_STAGING/design" || die "could not copy the design file $dfile"
-    done <<<"$design_files"
-  fi
-  mv "$PQ_STAGING" "$dir" || die "could not move the new task into new/"
-  trap - EXIT
+  # The summary reads what was written: the task's own header is what the tick
+  # will act on, so it is what is said.
+  local design_hdr artifact_hdr kind_hdr review_hdr budget_hdr review_said="" dep_say
+  design_hdr=$(hdr "$dir/plan.md" design); artifact_hdr=$(hdr "$dir/plan.md" artifact)
+  kind_hdr=$(hdr "$dir/plan.md" kind); review_hdr=$(hdr "$dir/plan.md" review)
+  budget_hdr=$(hdr "$dir/plan.md" budget)
+  [ "$review_hdr" = none ] && review_hdr=""
+  [ "$kind_hdr" = design ] && [ -z "$(plan_review "$plan")" ] && review_said=" (a design plan that names no tier)"
+  dep_say=$(dep_say_of "$repo" "$after_vals")
 
   msg "plan:   $plan"
   [ -n "$design_hdr" ] && msg "design: $design_hdr${artifact_hdr:+ - reviewed at $artifact_hdr}"
@@ -1894,8 +2001,284 @@ cmd_add() {
     warn "review: the plan names no Review: tier - its pull request will be labelled for a deep review"
   fi
   [ -n "$dep_say" ] && msg "$dep_say"
+  [ -f "$dir/hold" ] && msg "hold:   $(cat "$dir/hold") - it waits until you pq release it (pq ls shows its name once it is named)"
   msg "added:  new/$(basename "$dir")  ($model, effort $effort) - the next tick names it and queues it"
   repo_base_reset
+}
+
+# ── submit ──────────────────────────────────────────────────────────────────
+# A planning session in the desktop app writes its series' plan files and a
+# manifest, and `/queue` runs `pq submit <manifest>`: nobody is at a terminal,
+# so it asks nothing, validates everything first and prints for an agent to read.
+#
+#   { "title": "...", "after": "<source plan of an existing task>",
+#     "queue": ["<plan>", ...], "notes": ["<runbook>", ...] }
+#
+# `queue` is the line, in order, each entry building on the one before; `notes`
+# are never queued. The series record, $PQ_HOME/series/<id>/, is what makes a
+# second submit of the same manifest queue only what was appended: its ledger
+# `queued` holds one `source<TAB>stamp` line per entry ever queued, so a task
+# removed with `pq rm` is not queued again, and an entry already in it is not
+# looked at again - Claude Code prunes ~/.claude/plans, so its file may be gone.
+
+# The id of a manifest's series: a fingerprint of its absolute path.
+series_id() { printf '%s' "$1" | shasum -a 256 | cut -c1-16; }
+
+# Every queue and notes path of every series record, one per line.
+series_paths() {
+  local f
+  for f in "$PQ_HOME"/series/*/; do
+    # manifest.json alone is a record from before manifest.last existed.
+    f=${f}manifest.last; [ -f "$f" ] || f=${f%last}json
+    [ -f "$f" ] && jq -r '((.queue // []) + (.notes // []))[] | strings' "$f" 2>/dev/null
+  done
+  return 0
+}
+
+# `Repo: <absolute path>` of a plan in another repository. Not plan_line: that
+# strips every `_` and `*` from a value, which would mangle a path.
+plan_repo() {                           # plan_file -> the path, or nothing
+  awk '
+    /^[ \t]*(```|~~~)/ { fence = !fence; next }
+    fence { next }
+    { l = $0; sub(/^[ \t>+-]*/, "", l); sub(/^[*_`]*/, "", l)
+      if (tolower(l) !~ /^repo[*_`]*[ \t]*:/) next
+      sub(/^[^:]*:/, "", l); gsub(/^[ \t*_`]+|[ \t*`]+$/, "", l)
+      if (l != "") { print l; exit } }' "$1" 2>/dev/null
+}
+
+# The main checkout of the repository a directory is in, or nothing.
+main_checkout() {                       # dir
+  git -C "$1" worktree list --porcelain 2>/dev/null | awk '/^worktree /{print substr($0,10); exit}'
+}
+
+# The newest task, in any state, added from this plan, or nothing.
+task_by_source() {                      # plan_file -> task_dir
+  local d found=""
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    [ "$(hdr "$d/plan.md" source)" = "$1" ] && found=$d
+  done <<<"$(all_tasks all)"
+  [ -n "$found" ] && printf '%s' "$found"
+}
+
+# The repo an entry will be queued against: its `Repo:` line normalised, or the
+# repo submit runs in. A trailing slash, a symlink or `..` is the same checkout.
+submit_repo() {                         # plan cwd_repo
+  local r; r=$(plan_repo "$1")
+  if [ -n "$r" ]; then
+    r=$(design_expand "$r")
+    # Only an absolute path is normalised; anything else stays as written and
+    # fails the main-checkout check.
+    case "$r" in /*) r=$( (CDPATH='' cd -- "$r" 2>/dev/null && pwd -P) || printf '%s' "$r") ;; esac
+  else r=$2; fi
+  printf '%s' "$r"
+}
+
+# Can a task still be built on: not started, running, or in review. One that has
+# settled (archived, or done with its pull request merged or closed) cannot.
+task_open() {                           # task_dir
+  case "$(state_of "$1")" in
+    new|queue|running) return 0 ;;
+    done) reap_watching "$1" ;;
+    *) return 1 ;;
+  esac
+}
+
+# Does task A wait on task B, directly or through what it waits on? Followed by
+# stamp for a task still in new/ and by branch otherwise.
+task_leads_to() {                       # task_dir target_dir [depth]
+  local a=$1 target=$2 depth=${3:-0} s r b t
+  [ "$a" = "$target" ] && return 0
+  [ "$depth" -lt 40 ] || return 1
+  while IFS= read -r s; do
+    [ -n "$s" ] || continue
+    t=$(task_by_stamp "$s") && task_leads_to "$t" "$target" $((depth + 1)) && return 0
+  done <<<"$(cat "$a/after.new" 2>/dev/null)"
+  while IFS=$'\t' read -r _ r b _; do
+    [ -n "$b" ] || continue
+    t=$(task_by_branch "$r" "$b") && task_leads_to "$t" "$target" $((depth + 1)) && return 0
+  done <<<"$(after_list "$a")"
+  return 1
+}
+
+# An adopted task is part of the line: while it has not started and builds on
+# nothing, it is given the entry before it, as `pq after` would. Says what it did,
+# or that it does not build on its predecessor.
+adopt_chain() {                         # task_dir dep_stamp -> text for the output line
+  local d=$1 dep=$2 b
+  [ -n "$dep" ] || return 0
+  b=$(task_by_stamp "$dep") || return 0
+  # A line is single and has no loop: refuse a predecessor that already waits on
+  # this task, and one something else already builds on.
+  if task_leads_to "$b" "$d"; then printf ' - not chained: its predecessor already waits on it'; return 0; fi
+  if [ "$(hdr "$b/plan.md" repo)" = "$(hdr "$d/plan.md" repo)" ] \
+     && built_on_by "$(built_on "$d")" "$(hdr "$b/plan.md" repo)" "$(hdr "$b/plan.md" branch)" "$dep" >/dev/null; then
+    printf ' - not chained: something else already builds on its predecessor'; return 0
+  fi
+  if [ -s "$d/after" ] || [ -s "$d/after.new" ]; then
+    printf ' - it already builds on something else, so not on its predecessor'; return 0
+  fi
+  case "$(state_of "$d")" in
+    new) printf '%s\n' "$dep" > "$d/after.new"; printf ' - now builds on its predecessor' ;;
+    queue)
+      [ "$(state_of "$b")" != new ] || { printf ' - does not build on its predecessor, which is not named yet'; return 0; }
+      after_add "$d" "$(slug_of "$b")" "$(hdr "$b/plan.md" repo)" "$(hdr "$b/plan.md" branch)" "$(task_kind "$b")"
+      printf ' - now builds on its predecessor' ;;
+    *) printf ' - already started, so it does not build on its predecessor' ;;
+  esac
+}
+
+cmd_submit() {
+  [ $# -eq 1 ] || die "usage: pq submit <manifest>"
+  local manifest=$1
+  case "$manifest" in /*) ;; *) die "pq submit takes the manifest's absolute path: $manifest" ;; esac
+  [ -f "$manifest" ] || die "no such manifest: $manifest"
+  command -v jq >/dev/null 2>&1 || die "pq submit needs jq"
+  lock_wait
+
+  local sdir errs="" e
+  sdir="$PQ_HOME/series/$(series_id "$manifest")"
+  local ledger="$sdir/queued" prev_notes=""
+  # manifest.json is the last manifest that passed, which is what "new" notes
+  # are measured against; manifest.last is the last that parsed, passed or not,
+  # so the picker hides what even a failed submit names.
+  [ -f "$sdir/manifest.json" ] && prev_notes=$(jq -r '(.notes // [])[] | strings' "$sdir/manifest.json" 2>/dev/null)
+  if jq -e . "$manifest" >/dev/null 2>&1; then
+    mkdir -p "$sdir" && cp "$manifest" "$sdir/manifest.last"
+  fi
+  e=$(jq -r '
+    if type != "object" then "the manifest is not a JSON object"
+    elif (.queue | type) != "array" then "queue must be an array of absolute plan paths"
+    else
+      ( .queue[] | select((type != "string") or (startswith("/") | not)) | "queue entry is not an absolute path: \(.)" ),
+      ( .queue | map(strings) | group_by(.)[] | select(length > 1) | "queue lists a plan twice: \(.[0])" ),
+      ( .after // empty | select((type != "string") or (startswith("/") | not)) | "after is not an absolute path: \(.)" ),
+      ( if has("notes") and ((.notes | type) != "array" or any(.notes[]; (type != "string") or (startswith("/") | not)))
+        then "notes must be an array of absolute paths" else empty end )
+    end' "$manifest" 2>&1) || e="the manifest is not valid JSON: $manifest"
+  if [ -n "$e" ]; then
+    release_lock; printf 'pq: not queued - %s\n' "$e"; exit 1
+  fi
+
+  local after_plan entries notes
+  after_plan=$(jq -r '.after // empty' "$manifest")
+  entries=$(jq -r '.queue[]' "$manifest")
+  notes=$(jq -r '(.notes // [])[]' "$manifest")
+
+  # What is queued already, as source<TAB>stamp rows; the entries still to do.
+  touch "$ledger" 2>/dev/null || { mkdir -p "$sdir" && touch "$ledger"; }
+  # `fresh` is the entries with no task at all; one already added by `pq add`
+  # is adopted, so its plan file is not needed and not checked.
+  local todo="" fresh="" p cwd_repo repo seen_todo=0
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    if awk -F'\t' -v p="$p" '$1 == p { f = 1 } END { exit !f }' "$ledger"; then
+      # A new entry in the middle would be stacked after the last ledger one.
+      [ "$seen_todo" = 1 ] && errs="$errs$p: queued before, but it follows a new entry in the manifest - new entries go at the end"$'\n'
+      continue
+    fi
+    seen_todo=1; todo="$todo$p"$'\n'
+    task_by_source "$p" >/dev/null || fresh="$fresh$p"$'\n'
+  done <<<"$entries"
+  cwd_repo=$(main_checkout "$PWD")
+
+  # Validation: every error, nothing queued if there is one. Only entries not
+  # in the ledger are checked.
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    if [ ! -f "$p" ]; then errs="$errs$p: no such file"$'\n'; continue; fi
+    [ -n "$(plan_review "$p")" ] || errs="$errs$p: add a line 'Review: deep', 'Review: skim' or 'Review: visual'"$'\n'
+    [ -n "$(plan_model "$p")" ] || errs="$errs$p: add a line 'Model: sonnet', 'Model: opus' or 'Model: fable'"$'\n'
+    [ -n "$(plan_effort "$p")" ] || errs="$errs$p: add a line 'Effort: low', 'medium', 'high', 'xhigh' or 'max'"$'\n'
+    repo=$(submit_repo "$p" "")
+    if [ -n "$repo" ]; then
+      [ "$(main_checkout "$repo")" = "$repo" ] \
+        || errs="$errs$p: the 'Repo:' line must be an absolute path and name the main checkout of a git repository, not '$repo'"$'\n'
+    elif [ -z "$cwd_repo" ]; then
+      errs="$errs$p: no 'Repo:' line, and pq submit was not run inside a git repository"$'\n'
+    fi
+    if design_hinted "$p" && [ -z "$(design_mentions "$p" 2>/dev/null)" ]; then
+      errs="$errs$p: it is built from a design but cites no design file that exists - add a line 'Design file: /absolute/path.dc.html'"$'\n'
+    fi
+  done <<<"$fresh"
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    grep -qFx -- "$p" <<<"$prev_notes" && continue
+    [ -f "$p" ] || errs="$errs$p: a notes file that does not exist"$'\n'
+  done <<<"$notes"
+
+  # The first new entry's dependency: `after` while the ledger is empty, else
+  # the newest earlier ledger entry whose task still exists - unless that has
+  # settled, when the entry starts from the default branch.
+  local first_dep="" after_task="" dtask="" first_repo="" st
+  if [ -n "$todo" ]; then
+    p=$(sed -n 1p <<<"$todo")
+    if dtask=$(task_by_source "$p"); then first_repo=$(hdr "$dtask/plan.md" repo); else first_repo=$(submit_repo "$p" "$cwd_repo"); fi
+    if [ ! -s "$ledger" ]; then
+      if [ -n "$after_plan" ]; then
+        after_task=$(task_by_source "$after_plan") || after_task=""
+        if [ -z "$after_task" ]; then
+          errs="${errs}after: no pq task was added from $after_plan"$'\n'
+        elif ! task_open "$after_task"; then
+          errs="${errs}after: $(slug_of "$after_task") has settled - nothing builds on it"$'\n'
+        else first_dep=$(stamp_of "$after_task"); fi
+      fi
+    else
+      while IFS=$'\t' read -r _ st; do
+        [ -n "$st" ] && after_task=$(task_by_stamp "$st") && { task_open "$after_task" && first_dep=$st; break; }
+      done <<<"$(awk '{ a[NR] = $0 } END { for (i = NR; i >= 1; i--) print a[i] }' "$ledger")"
+      [ -n "$first_dep" ] || after_task=""
+    fi
+    # A stack is a single line: refuse one something already builds on, as the
+    # picker does (same repo only; elsewhere it is a wait for a merge).
+    if [ -n "$first_dep" ] && [ "$(hdr "$after_task/plan.md" repo)" = "$first_repo" ] \
+       && built_on_by "$(built_on "$dtask")" "$first_repo" "$(hdr "$after_task/plan.md" branch)" "$first_dep" >/dev/null; then
+      errs="${errs}$p: $(slug_of "$after_task") already has a task built on it"$'\n'
+    fi
+  fi
+
+  if [ -n "$errs" ]; then
+    release_lock
+    printf 'pq: not queued - fix these and submit again:\n%s' "$errs"
+    exit 1
+  fi
+  cp "$manifest" "$sdir/manifest.json"
+  if [ -z "$todo" ]; then
+    release_lock; printf 'nothing new to queue\n'; return 0
+  fi
+
+  local dep=$first_dep dir stamp model effort say lines="" failed="" errf
+  errf=$(mktemp)
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    repo=$(submit_repo "$p" "$cwd_repo")
+    if dir=$(task_by_source "$p"); then
+      lines="${lines}adopted  $p  already added as $(slug_of "$dir")$(adopt_chain "$dir" "$dep")"$'\n'
+    else
+      model=$(plan_model "$p"); effort=$(plan_effort "$p")
+      if ! dir=$(NO_COLOR=1 task_stage "$p" "$repo" "$model" "$effort" "" "$dep" 2>"$errf"); then
+        failed="$p: $(sed 's/^pq: //' "$errf" | tr '\n' ' ')"
+        break
+      fi
+      say=$(dep_say_of "$repo" "$dep")
+      lines="${lines}queued   $p  $(slug_of "$dir")  ($model, effort $effort)${say:+  $say}"
+      [ -f "$dir/hold" ] && lines="$lines  held: $(cat "$dir/hold")"
+      lines="$lines"$'\n'
+    fi
+    stamp=$(stamp_of "$dir")
+    printf '%s\t%s\n' "$p" "$stamp" >> "$ledger"
+    dep=$stamp
+  done <<<"$todo"
+  rm -f "$errf"
+  release_lock
+  repo_base_reset
+  printf '%s' "$lines"
+  if [ -n "$failed" ]; then
+    printf 'pq: stopped at %s\nWhat was queued above stays queued; fix it and submit again.\n' "$failed"
+    exit 1
+  fi
+  printf 'queue directory: %s\nthe next tick names and dispatches them\n' "$PQ_HOME/new"
 }
 
 # ── pane state ──────────────────────────────────────────────────────────────
@@ -3121,12 +3504,14 @@ agent_cell() {                          # task_dir state
       return
       ;;
     queue)
-      [ -f "$d/after" ] || { printf -- '-'; return; }
       local verdict detail lbl cnt
       IFS=$'\t' read -r verdict detail <<<"$(after_state "$d")"
       case "$verdict" in
-        # Eligible, and building on it once a slot frees: nothing to wait on.
-        met|stack\ *) printf -- '-' ;;
+        # Eligible, and building on it once a slot frees: nothing to wait on -
+        # unless it is held, when the hold is the one thing stopping it.
+        met|stack\ *)
+          if [ -f "$d/hold" ]; then printf 'held: %s' "$(cell "$(head -n1 "$d/hold")" "$PQ_LABEL_MAX")"
+          else printf -- '-'; fi ;;
         on\ *) printf 'on %s' "$(cell "${verdict#on }" "$PQ_LABEL_MAX")" ;;
         waiting\ *)
           lbl=${verdict#waiting }; cnt=${lbl##* }; lbl=${lbl% *}
@@ -3315,7 +3700,7 @@ cmd_ls() {
     agent=$(agent_cell "$d" "$st")
     case "$agent" in
       permission|gone|exited|blocked|unknown|quiet|unsent|error|failed) needs=$((needs + 1)) ;;
-      dead\ *|stalled\ *|held\ *)                     needs=$((needs + 1)) ;;
+      dead\ *|stalled\ *|held\ *|held:\ *)           needs=$((needs + 1)) ;;
       naming\ failed|blocker\ gone)                   needs=$((needs + 1)) ;;
       review\ lapsed|ci\ failed|conflict|new\ review)  needs=$((needs + 1)) ;;
       restack|parent\ closed)                         needs=$((needs + 1)) ;;
@@ -3349,6 +3734,7 @@ cmd_ls() {
     esac
     if [ "$as_json" = 1 ]; then
       case "$(after_state "$d")" in met$'\t'*|stack\ *) blocked=false ;; *) blocked=true ;; esac
+      [ -f "$d/hold" ] && blocked=true
       local merged closed reaped held
       merged=$(st "$d" PQ_MERGED); closed=$(st "$d" PQ_CLOSED)
       reaped=$(st "$d" PQ_REAPED); held=$(st "$d" PQ_REAP_HELD)
@@ -3358,7 +3744,7 @@ cmd_ls() {
         --arg agent "$agent" --arg pr "${num:-}" --arg prstate "${prstate:-}" \
         --arg draft "$draft" --arg stamp "$(stamp_of "$d")" \
         --arg merged "$merged" --arg closed "$closed" \
-        --arg reaped "$reaped" --arg held "$held" \
+        --arg reaped "$reaped" --arg held "$held" --arg hold "$(head -n1 "$d/hold" 2>/dev/null)" \
         --arg review "$(st "$d" PQ_REVIEW)" --arg review_result "$(review_result "$d")" \
         --arg security "$(st "$d" PQ_SECURITY)" --arg security_result "$(st "$d" PQ_SECURITY_RESULT)" \
         --arg visual "$(st "$d" PQ_VISUAL)" --arg visual_result "$(st "$d" PQ_VISUAL_RESULT)" \
@@ -3366,6 +3752,7 @@ cmd_ls() {
         --arg tier "$(st "$d" PQ_TIER)" --arg tier_why "$(tier_why "$d")" \
         --arg app_lines "$(st "$d" PQ_TIER_LINES)" --arg oversize "$(st "$d" PQ_TIER_OVER)" \
         --arg plan_review "$(hdr "$d/plan.md" review)" --arg budget "$(hdr "$d/plan.md" budget)" \
+        --arg source "$(hdr "$d/plan.md" source)" \
         --arg stack_parent "$(st "$d" PQ_STACK_PARENT)" --arg stack "$(st "$d" PQ_STACK)" \
         --arg restack "$(stack_json "$d")" \
         --arg cost "$(cost_sum "$d")" \
@@ -3382,11 +3769,11 @@ cmd_ls() {
           after: $after, blocked: $blocked, holding_slot: $holding_slot,
           stack_parent: ($stack_parent|str), stack: ($stack|num), restack: ($restack|str),
           merged: ($merged|str), closed: ($closed|str),
-          reaped: ($reaped|str), held: ($held|str),
+          reaped: ($reaped|str), held: ($held|str), hold: ($hold|str),
           review: ($review|str), review_result: ($review_result|str),
           security: ($security|str), security_result: ($security_result|str),
           visual: ($visual|str), visual_result: ($visual_result|str),
-          plan_review: ($plan_review|str), budget: ($budget|num),
+          plan_review: ($plan_review|str), budget: ($budget|num), source: ($source|str),
           tier: ($tier|str), tier_why: ($tier_why|str), app_lines: ($app_lines|num),
           oversize: ($oversize == "1"),
           design: (if $design == "" then [] else ($design | split(", ")) end),
@@ -3584,6 +3971,49 @@ cmd_after() {
   release_lock
   rm -f "$PR_CACHE" "$PR_ANS"
   repo_base_reset
+}
+
+# `pq release <task>` lets a held task go: it drops the `hold` file a plan's
+# `Hold: <reason>` line wrote (see plan_hold), and says what the task now waits
+# for, if anything - a hold is one gate, and a dependency is another. Under the
+# lock, with the task found again, so a tick cannot claim it between the check
+# and the removal. Only what has not started can be held, so a task that has
+# left queue/ and new/ is refused, as is one with no hold.
+cmd_release() {
+  local d; d=$(find_task "${1:-}") || exit 1
+  [ $# -eq 1 ] || die "usage: pq release <task>"
+  local slug st; slug=$(slug_of "$d"); st=$(state_of "$d")
+  case "$st" in
+    new|queue) ;;
+    *) die "$slug is $st - a hold only gates what has not started" ;;
+  esac
+  [ -f "$d/hold" ] || die "$slug is not held"
+  task_locked "$d" >/dev/null || exit 1
+  # The lock may have waited out a tick that changed the task, and task_locked
+  # has checked it did not move; the file can still have gone.
+  [ -f "$d/hold" ] || { release_lock; die "$slug is not held"; }
+  rm -f "$d/hold"
+  local what=""
+  if [ "$st" = new ]; then
+    what="it is still to be named, and then queued"
+  else
+    local verdict
+    # The verdict needs the forge's answers for its dependencies, as pq after
+    # loads them; with an empty cache every blocker would read unknown.
+    pr_load_all "$(after_list "$d" | awk -F'\t' '{ print $2 "\t" $3 }')"
+    IFS=$'\t' read -r verdict _ <<<"$(after_state "$d")"
+    case "$verdict" in
+      met|stack\ *) what="" ;;
+      on\ *)      what="it still waits for ${verdict#on } to be marked ready" ;;
+      waiting\ *) what="it still waits on ${verdict#waiting }" ; what=${what% *} ;;
+      *)           what="it still has a blocker: pq after $slug" ;;
+    esac
+  fi
+  release_lock
+  rm -f "$PR_CACHE" "$PR_ANS"
+  repo_base_reset
+  if [ -n "$what" ]; then msg "released $slug - $what"
+  else msg "released $slug - the next tick starts it once a slot is free"; fi
 }
 
 # Drops pq's record and nothing else. A dispatched task has a worktree, a branch
@@ -4173,6 +4603,18 @@ and resolve one with:
     gh api graphql -F id=<thread id> -f query='
       mutation($id: ID!) { resolveReviewThread(input: { threadId: $id }) { thread { isResolved } } }'
 
+## Comments on GitHub
+
+Every comment or reply you post on GitHub - an inline reply, a conversation comment, a review - ends with this line, on a line of its own:
+
+    <!-- pq:agent -->
+
+pq, its reviewers and Tom all comment from the account that opened the pull request.
+The marker is how pq tells yours from his: a comment from that account without it is Tom's, and you answer it like any reviewer's.
+pq passes his comments on to you while the pull request is open, a draft included, once its review gate is over; what he said during the gate reaches you after it.
+Answer an inline comment on its thread, and resolve the thread when you fixed it.
+Answer a conversation comment or a review with one conversation comment that quotes it and says what you did and in which commit.
+
 Never wait for input - there is nobody watching.
 EOF
   } > "$tmp" || { rm -f "$tmp"; return 1; }
@@ -4216,15 +4658,18 @@ agent_name() {                          # slug [suffix]
   printf '%s' "$n"
 }
 
-agent_start() {                         # task_dir pane model effort -> 0 an agent is up in the pane
+# Extra arguments go to Claude ahead of the rest: `--session-id <uuid>` on a
+# dispatch, `--resume <uuid>` when the agent is brought back (agent_revive).
+agent_start() {                         # task_dir pane model effort [claude args...] -> 0 an agent is up in the pane
   local d=$1 pane=$2 model=$3 effort=$4 slug name code rc try
+  shift 4
   slug=$(slug_of "$d")
   for try in 1 2; do
     if [ "$try" = 1 ]; then name=$(agent_name "$slug"); else name=$(agent_name "$slug" "$(date -u +%H%M%S)"); fi
     # Shielded like `wt new`: a Ctrl-C mid-start would otherwise leave a Claude
     # half-launched with nobody to record it.
     shielded herdr_api agent start "$name" --kind claude --pane "$pane" --timeout "$PQ_AGENT_START_MS" \
-      -- --model "$model" --effort "$effort" --settings "$(task_home "$d")/settings.json"
+      -- "$@" --model "$model" --effort "$effort" --settings "$(task_home "$d")/settings.json"
     rc=$?
     code=$(herdr_err "$SHIELDED_OUT")
     if [ -z "$code" ] && { [ "$rc" != 0 ] || [ -z "$SHIELDED_OUT" ]; }; then code="herdr exited $rc with no answer"; fi
@@ -4242,6 +4687,108 @@ agent_start() {                         # task_dir pane model effort -> 0 an age
   return 1
 }
 
+# ── bringing a gone agent back ───────────────────────────────────────────────
+# A herdr restart, a reboot or a closed workspace leaves a task whose agent is
+# gone while its worktree, branch and pull request are fine. Handing that to you
+# loses the conversation; `claude --resume` brings it back whole, its system
+# prompt included. So everywhere pq would hand a task over because "its agent is
+# gone" (the watch, the review gate, the restack) it revives the agent first and
+# prompts it on the next tick, once the pane reads idle. Two tries
+# (PQ_REVIVES, cleared once the resumed agent has proved itself: a prompt lands, or
+# its hooks write a record after the resume), then the hand-over as before.
+REVIVES=2
+
+# The implementer's conversation: the one dispatch chose, or - for a task
+# dispatched before that - the newest implementer session in the cost ledger.
+agent_session() {                       # task_dir -> session id, or nothing
+  local d=$1 sid f
+  sid=$(st "$d" PQ_SESSION)
+  if [ -n "$sid" ]; then printf '%s' "$sid"; return 0; fi
+  local best=""
+  for f in "$d"/cost/*.json; do
+    [ -f "$f" ] && [ "$(jq -r '.what // ""' "$f" 2>/dev/null)" = implementer ] || continue
+    if [ -z "$best" ] || [ "$f" -nt "$best" ]; then best=$f; fi
+  done
+  [ -z "$best" ] || basename "$best" .json
+  return 0
+}
+
+# 1 when the pane's shell sits at the worktree root (or herdr gave no cwd).
+pane_rooted() {                         # pane worktree
+  awk -F'\t' -v p="$1" -v w="$2" '$1 == p { print ((($4 == "" && $5 == "") || $4 == w || $5 == w) ? 1 : 0); exit }' <<<"$PIDX"
+}
+
+# Whether this task's gone agent can be brought back, and has tries left.
+agent_revivable() {                     # task_dir -> 0 yes
+  local d=$1 repo branch wt tries pstate prstate pane
+  [ -z "$(st "$d" PQ_REAPED)" ] || return 1
+  wt=$(st "$d" PQ_WORKTREE); [ -n "$wt" ] && [ -d "$wt" ] || return 1
+  # A resume that took - a hook record stamped after it - is proven, and its
+  # count starts over; one that did not is what the bound is for.
+  local at revived; revived=$(st "$d" PQ_REVIVED_AT)
+  at=$(agent_event "$d" | cut -f2)
+  if [ -n "$revived" ] && [ "${at:-0}" -gt "$revived" ] 2>/dev/null; then st_clear "$d" PQ_REVIVES PQ_REVIVED_AT; fi
+  tries=$(st "$d" PQ_REVIVES); [ "${tries:-0}" -lt "$REVIVES" ] 2>/dev/null || return 1
+  pane=$(task_pane "$d"); pstate=$(pane_state "$pane")
+  case "$pstate" in
+    missing) ;;
+    # A shell not at the worktree root would resume from the wrong directory,
+    # and a second workspace would orphan the task's own: left to you.
+    noagent) [ "$(pane_rooted "$pane" "$wt")" = 1 ] || return 1 ;;
+    *) return 1 ;;
+  esac
+  repo=$(hdr "$d/plan.md" repo); branch=$(hdr "$d/plan.md" branch)
+  prstate=$(pr_get "$repo" "$branch" | cut -f2)
+  case "$prstate" in MERGED|CLOSED) return 1 ;; esac
+  [ -n "$(agent_session "$d")" ]
+}
+
+# Start the agent again in its own pane, or in a new workspace on its worktree
+# when the pane is gone or its shell is not sitting at the worktree root (Claude
+# keeps sessions per directory, so `--resume` from a subdirectory would not find
+# its conversation). 0 when herdr has an agent up; the caller prompts it on a
+# later tick. Never dies.
+agent_revive() {                        # task_dir -> 0 an agent is up again
+  local d=$1 slug pane pstate sid wt model effort tries where json ws="" revived_now
+  agent_revivable "$d" || return 1
+  slug=$(slug_of "$d"); sid=$(agent_session "$d"); wt=$(st "$d" PQ_WORKTREE)
+  model=$(hdr "$d/plan.md" model); effort=$(hdr "$d/plan.md" effort)
+  pane=$(task_pane "$d"); pstate=$(pane_state "$pane")
+  tries=$(st "$d" PQ_REVIVES); st_set "$d" PQ_REVIVES "$(( ${tries:-0} + 1 ))"; revived_now=$(epoch); st_set "$d" PQ_REVIVED_AT "$revived_now"
+  where="in its pane"
+  if [ "$pstate" = missing ]; then
+    shielded herdr_api workspace create --cwd "$wt" --label "$slug" --no-focus
+    json=$SHIELDED_OUT
+    pane=$(jq -r '.result.root_pane.pane_id // empty' 2>/dev/null <<<"$json")
+    ws=$(jq -r '.result.workspace.workspace_id // empty' 2>/dev/null <<<"$json")
+    if [ -z "$pane" ]; then
+      warn "$slug: could not open a workspace to resume its agent in"; return 1
+    fi
+    st_set "$d" PQ_WORKSPACE "$ws"
+    st_set "$d" PQ_PANE "$pane"
+    where="in a new workspace"
+  fi
+  # The old session's last hook record (a permission dialog the restart ended,
+  # say) says nothing about this one, and a resumed Claude with no prompt fires
+  # no hook to replace it: so it is rewritten as idle, unless it already says
+  # idle - the evidence that the agent had answered, which the gate reads. A
+  # nudge sent just before the restart is not waiting to be taken any more.
+  [ "$(agent_event "$d" | cut -f1)" = idle ] \
+    || { mkdir -p "$(task_home "$d")"; printf '{"event":"idle","at":%s}' "$revived_now" > "$(task_home "$d")/agent.json"; }
+  st_clear "$d" PQ_SENT_AT PQ_ENTERS PQ_ENTER_AT PQ_WRAPUP_SINCE
+  if ! agent_start "$d" "$pane" "${model:-$PQ_DEFAULT_MODEL}" "${effort:-$PQ_DEFAULT_EFFORT}" --resume "$sid"; then
+    # A workspace pq opened for this and could not use is not left behind.
+    [ -z "$ws" ] || herdr workspace close "$ws" >/dev/null 2>&1
+    return 1
+  fi
+  # This tick's snapshot predates the start: say what is there now, so nothing
+  # later in the tick revives it a second time.
+  PIDX=$(awk -F'\t' -v p="$pane" -v w="$wt" 'BEGIN { OFS = "\t" } $1 != p { print }
+    END { print p, "claude", "unknown", w, w }' <<<"$PIDX")
+  PIDX_OK=1
+  msg "$slug: resumed its agent (session $sid) $where"
+  return 0
+}
 # The one way pq talks to a task's agent. Prints the error code when there is
 # one. 0 sent, 2 the agent is blocked on a dialog (the prompt was not sent, and
 # will go on the first tick after it is answered), 1 anything else.
@@ -4257,7 +4804,7 @@ agent_prompt() {                        # task_dir text
   code=$(herdr_err "$out")
   if [ -z "$code" ] && { [ "$rc" != 0 ] || [ -z "$out" ]; }; then code="herdr exited $rc with no answer"; fi
   if [ -z "$code" ]; then
-    st_set "$d" PQ_SENT_AT "$sent"; st_clear "$d" PQ_ENTERS PQ_ENTER_AT
+    st_set "$d" PQ_SENT_AT "$sent"; st_clear "$d" PQ_ENTERS PQ_ENTER_AT PQ_REVIVES PQ_REVIVED_AT
     return 0
   fi
   printf '%s' "$code"
@@ -4433,7 +4980,15 @@ dispatch_task() {                       # task_dir  -> 0 launched, 1 failed, 2 w
     [ "$fresh" = 1 ] || pst=$(pane_state "$pane")
     case "$pst" in
       noagent|missing|"")
-        agent_start "$d" "$pane" "${model:-$PQ_DEFAULT_MODEL}" "${effort:-$PQ_DEFAULT_EFFORT}" || return 1 ;;
+        # The session id is chosen here and kept, so a later `--resume` needs no
+        # guessing which conversation was the implementer's.
+        local sid; sid=$(uuidgen 2>/dev/null | tr '[:upper:]' '[:lower:]')
+        if [ -n "$sid" ]; then
+          st_set "$d" PQ_SESSION "$sid"
+          agent_start "$d" "$pane" "${model:-$PQ_DEFAULT_MODEL}" "${effort:-$PQ_DEFAULT_EFFORT}" --session-id "$sid" || return 1
+        else
+          agent_start "$d" "$pane" "${model:-$PQ_DEFAULT_MODEL}" "${effort:-$PQ_DEFAULT_EFFORT}" || return 1
+        fi ;;
       *) msg "$(slug_of "$d"): an agent is already in $pane - not starting another" ;;
     esac
     st_set "$d" PQ_STARTED "$(now)"
@@ -4783,11 +5338,14 @@ stack_restack() {                       # task_dir dry onto fp own pnum [onto_sh
   pstate=$(pane_state "$(task_pane "$d")")
   local handover="" tries
   tries=$(st "$d" PQ_STACK_FIXES); tries=${tries:-0}
-  case "$pstate" in noagent|missing) handover="its agent is gone" ;; esac
-  if [ -z "$handover" ]; then
-    if [ "$(st "$d" PQ_STACK_FP)" = "$fp" ]; then handover="its agent looked and left it as it was"
-    elif [ "$tries" -ge "$STACK_FIXES" ]; then handover="its agent has had $tries goes at restacking it"; fi
-  fi
+  if [ "$(st "$d" PQ_STACK_FP)" = "$fp" ]; then handover="its agent looked and left it as it was"
+  elif [ "$tries" -ge "$STACK_FIXES" ]; then handover="its agent has had $tries goes at restacking it"; fi
+  case "$pstate" in noagent|missing)
+    if [ -z "$handover" ] && agent_revivable "$d"; then
+      [ "$dry" = 1 ] && { msg "would resume $slug's agent - $word"; return 0; }
+      agent_revive "$d"; return 0
+    fi
+    [ -n "$handover" ] || handover="its agent is gone" ;; esac
   if [ -n "$handover" ]; then
     [ "$dry" = 1 ] && { msg "would leave $slug's restack to you - $word, and $handover"; return 0; }
     [ "$(st "$d" PQ_STACK_NEEDS)" = restack ] || { st_set "$d" PQ_STACK_NEEDS restack
@@ -5524,10 +6082,56 @@ PQ_REPORT_STEMS="security visual"
 report_noun() { case "$1" in security) printf 'security review' ;; visual) printf 'design review' ;; *) printf 'review' ;; esac; }
 report_who()  { case "$1" in security) printf 'security reviewer' ;; visual) printf 'design reviewer' ;; *) printf 'reviewer' ;; esac; }
 
+# The code reviewer posts its inline comments from the author's account, unmarked,
+# so the watch has to know when it was running: every try's window, launch to end,
+# as `start-end,` epoch pairs in PQ_REVIEW_WINDOWS (a word, as state.env wants), since a later try overwrites
+# PQ_REVIEW_AT. A try's end is when its .rc landed, or when it was killed or
+# found vanished, else PQ_REVIEW_TIMEOUT after it began and never later than that; the last try's is read
+# from there rather than copied, until the next launch.
+review_window_end() {                   # task_dir -> epoch the current try ends or ended
+  local end; end=$(st "$1" PQ_REVIEW_END)
+  [ -n "$end" ] || end=$(stat -f %m "$1/review.rc" 2>/dev/null) || end=""
+  # A try that vanished (the Mac slept, pq was killed) wrote neither: it is over
+  # at the latest when pq would have killed it, never open for good.
+  # Whatever was recorded, a try is over by then: a tick that notices a vanished
+  # try days later does not stretch its window to the tick.
+  local at cap; at=$(st "$1" PQ_REVIEW_AT)
+  if [ -n "$at" ]; then
+    cap=$(( at + PQ_REVIEW_TIMEOUT ))
+    if [ -z "$end" ] || [ "$end" -gt "$cap" ]; then end=$cap; fi
+  fi
+  printf '%s' "$end"
+}
+# The end of a try that was running and left no .rc: now, which the window caps.
+review_window_stop() {                  # task_dir stem
+  [ "$2" = review ] && [ -n "$(st "$1" PQ_REVIEW_AT)" ] && [ ! -f "$1/review.rc" ] \
+    && [ -z "$(st "$1" PQ_REVIEW_END)" ] && st_set "$1" PQ_REVIEW_END "$(epoch)"
+  return 0
+}
+review_window_close() {                 # task_dir - file the current try's window away
+  local d=$1 at end
+  at=$(st "$d" PQ_REVIEW_AT)
+  if [ -n "$at" ]; then
+    end=$(review_window_end "$d")
+    st_set "$d" PQ_REVIEW_WINDOWS "$(st "$d" PQ_REVIEW_WINDOWS)$at-$end,"
+    st_set "$d" PQ_REVIEW_AT ""
+  fi
+  [ -z "$(st "$d" PQ_REVIEW_END)" ] || st_set "$d" PQ_REVIEW_END ""
+}
+# Every window as `start-end` words.
+review_windows() {                      # task_dir
+  local d=$1 at end; at=$(st "$d" PQ_REVIEW_AT)
+  st "$d" PQ_REVIEW_WINDOWS | tr ',' ' '
+  [ -n "$at" ] || return 0
+  end=$(review_window_end "$d")
+  printf ' %s-%s' "$at" "$end"
+}
+
 reviewer_launch() {                     # task_dir stem cwd cmd...
   local d=$1 stem=$2 cwd=$3 key pid
   shift 3
   key=$(reviewer_key "$stem")
+  [ "$stem" != review ] || review_window_close "$d"
   rm -f "$d/$stem.rc" "$d/$stem.json" "$d/$stem.err" "$d/$stem.md" "$d/$stem".*.tmp
   # Job control puts the subshell in a process group of its own, as `shielded`
   # does - but nobody waits on this one. HUP and INT are ignored so the reviewer
@@ -5570,6 +6174,7 @@ reviewer_launch() {                     # task_dir stem cwd cmd...
 reviewer_kill() {                       # task_dir stem
   local d=$1 stem=$2 pid; pid=$(st "$d" "$(reviewer_key "$stem")_PID")
   cost_book "$d" "$stem"
+  review_window_stop "$d" "$stem"
   if [ -n "$pid" ] && review_alive "$pid"; then
     kill -TERM -- "-$pid" 2>/dev/null || pkill -TERM -g "$pid" 2>/dev/null || true
   fi
@@ -5654,6 +6259,7 @@ review_collect() {                      # task_dir -> "ok N" | ok | empty | fail
 reviewer_try_failed() {                 # task_dir stem result why
   local d=$1 stem=$2 result=$3 why=$4 key noun final slug tries
   key=$(reviewer_key "$stem")
+  review_window_stop "$d" "$stem"
   case "$stem" in review) noun=review; final=posted ;; *) noun=$(report_noun "$stem"); final="done" ;; esac
   slug=$(slug_of "$d"); tries=$(st "$d" "${key}_TRIES"); tries=${tries:-0}
   st_set "$d" "${key}_RESULT" "$result"
@@ -5966,6 +6572,10 @@ review_task() {                         # task_dir dry
           # A report review still to finish is let finish: its report lands
           # on the pull request, which is where you will be resolving it now.
           reports_busy "$d" && return 0
+          if agent_revivable "$d"; then
+            [ "$dry" = 1 ] && { msg "would resume $slug's agent to resolve the review of #$pr"; return 0; }
+            agent_revive "$d"; return 0
+          fi
           [ "$dry" = 1 ] && { msg "would mark $slug's review lapsed - its agent is gone"; return 0; }
           st_set "$d" PQ_REVIEW lapsed; st_set "$d" PQ_REVIEW_WHY noagent
           warn "$slug: review posted on #$pr, but its agent is gone - resolve the comments yourself and mark it ready"
@@ -6027,6 +6637,7 @@ review_task() {                         # task_dir dry
           st_set "$d" PQ_REVIEW_FIRST "$(st "$d" PQ_REVIEW_RESULT)"
           st_set "$d" PQ_REVIEW_TRIES 0; st_set "$d" PQ_REVIEW_RESULT ""; st_set "$d" PQ_REVIEW_POSTED ""
           st_set "$d" PQ_REVIEW_RETRY_AT ""; st_set "$d" PQ_REVIEW_SPLIT ""; st_set "$d" PQ_REVIEW_WAIT ""
+          review_window_close "$d"
           st_set "$d" PQ_REVIEW pending
           [ -z "$(st "$d" PQ_WRAPUP_SINCE)" ] || st_set "$d" PQ_WRAPUP_SINCE ""
           msg "$slug: the answers to the review of #$pr added $lines app line$([ "$lines" = 1 ] || printf s) - a second review reads them next"
@@ -6035,8 +6646,39 @@ review_task() {                         # task_dir dry
         fi
         return 0
       fi
+      if [ -n "$(st "$d" PQ_REVIEW_RESEND)" ]; then
+        case "$pstate" in idle|done|unknown)
+          agent_blocked "$d" && return 0
+          [ "$dry" = 1 ] && { msg "would send $slug's resumed agent the review follow-up again"; return 0; }
+          local rcode rrc
+          rcode=$(agent_prompt "$d" "$(cat "$d/gate-prompt.txt")"); rrc=$?
+          case "$rrc" in
+            0) st_set "$d" PQ_REVIEW_RESEND ""; st_set "$d" PQ_REVIEW_PROMPTED "$(now)"; st_set "$d" PQ_REVIEW_WAIT ""
+               # As review_deliver: this tick's snapshot still reads idle.
+               [ -z "$(st "$d" PQ_WRAPUP_SINCE)" ] || st_set "$d" PQ_WRAPUP_SINCE ""
+               msg "$slug: sent its resumed agent the review follow-up again" ;;
+            2) [ "$(st "$d" PQ_REVIEW_WAIT)" = blocked ] || { st_set "$d" PQ_REVIEW_WAIT blocked
+                 msg "$slug: the agent is on a dialog - the review follow-up waits for you to answer it"; } ;;
+            *) [ "$(st "$d" PQ_REVIEW_WAIT)" = error ] || { st_set "$d" PQ_REVIEW_WAIT error
+                 warn "$slug: could not deliver the review follow-up ($rcode) - retrying each tick"; } ;;
+          esac
+          return 0 ;;
+        esac
+      fi
       case "$pstate" in
         noagent|missing)
+          if agent_revivable "$d"; then
+            [ "$dry" = 1 ] && { msg "would resume $slug's agent to finish #$pr"; return 0; }
+            # It may have been cut off mid-answer: the last prompt goes again,
+            # to the resumed agent, once it reads idle.
+            # Unless its last record already says it had answered: that stays,
+            # and review_answered reads it once the agent is back.
+            local ans="" aev aat gp; gp=$(epoch_of "$(st "$d" PQ_REVIEW_PROMPTED)")
+            IFS=$'\t' read -r aev aat _ <<<"$(agent_event "$d")"
+            [ "$aev" = idle ] && [ -n "$gp" ] && [ "${aat:-0}" -gt "$gp" ] 2>/dev/null && ans=1
+            agent_revive "$d" && [ -z "$ans" ] && [ -s "$d/gate-prompt.txt" ] && st_set "$d" PQ_REVIEW_RESEND 1
+            return 0
+          fi
           [ "$dry" = 1 ] && return 0
           st_set "$d" PQ_REVIEW lapsed; st_set "$d" PQ_REVIEW_WHY noagent
           warn "$slug: #$pr is still a draft and its agent is gone - look at it" ;;
@@ -6062,9 +6704,20 @@ review_task() {                         # task_dir dry
 review_deliver() {                      # task_dir text okmsg staged
   local d=$1 text=$2 okmsg=$3 staged=${4:-} slug code rc
   slug=$(slug_of "$d")
+  # The marker sentence goes before the closing never-wait line, as watch_prompt's does.
+  local never="Never wait for input - there is nobody watching." mark; mark=$(agent_mark_sentence)
+  case "$text" in
+    *"$never") text="${text%"$never"}${mark# } $never" ;;
+    *) text="$text$mark" ;;
+  esac
   code=$(agent_prompt "$d" "$text"); rc=$?
   case "$rc" in
     0)
+      # The first gate prompt sends the agent through every inline comment, Tom's
+      # included, so the watch does not hand those over again once the gate is over.
+      [ -n "$(st "$d" PQ_WATCH_GATE_AT)" ] || st_set "$d" PQ_WATCH_GATE_AT "$(now)"
+      # Kept, so a resumed agent is sent the very prompt it was last given.
+      printf '%s' "$text" > "$d/gate-prompt.txt"; st_set "$d" PQ_REVIEW_RESEND ""
       st_set "$d" PQ_REVIEW prompted; st_set "$d" PQ_REVIEW_PROMPTED "$(now)"; st_set "$d" PQ_REVIEW_WAIT ""
       st_set "$d" PQ_REVIEW_STAGED "$staged"
       # This tick's snapshot predates the prompt and still reads idle, so a
@@ -6400,7 +7053,9 @@ report_step() {                         # task_dir dry pr pstate stem
         case "$(report_collect "$d" "$stem")" in
           ok)
             [ "$dry" = 1 ] && { msg "would record $slug's $noun as done"; return 0; }
-            jq -j '.result' "$d/$stem.json" > "$d/$stem.md" 2>/dev/null
+            # Marked in the file itself: the follow-up may hand it to the agent to
+            # post, and it must not read as Tom's when it is.
+            { jq -j '.result' "$d/$stem.json"; printf '\n\n%s\n' "$PQ_AGENT_MARK"; } > "$d/$stem.md" 2>/dev/null
             st_set "$d" "$key" "done"; st_set "$d" "${key}_RESULT" ok
             local cost; cost=$(fmt_cost "$(jq -r '.total_cost_usd // empty' "$d/$stem.json" 2>/dev/null)" \
                                         "$(jq -r '.duration_ms // empty' "$d/$stem.json" 2>/dev/null)")
@@ -6496,19 +7151,25 @@ review_cell() {                         # task_dir
 #   ci         every check has finished and at least one failed. Only once they
 #              have all finished, so one prompt carries the whole set rather than
 #              a prompt per check as they come in
-#   review     feedback from a person since the pull request was marked ready: a
-#              new inline thread, a reply from someone other than the author, a
-#              review with a verdict or a body, a comment on the conversation
+#   review     feedback from a person: an inline comment or reply, a review with
+#              a verdict or a body, a comment on the conversation. Watched from
+#              the moment the pull request opens, a draft too once the review gate
+#              is over; the other two only once it is ready
 #
 # Every comment pq's own agents post is under the account the pull request was
 # opened from - the implementer, both reviewers, pq's security report - and so is
 # anything Tom writes himself, so the author cannot tell a person from an agent on
-# its own. What does is time and shape: only what arrived after the watch began
-# (PQ_WATCH_SINCE, the tick the gate reached `ready`), bots never, and from the
-# author only a new inline thread, which an implementer answering review does not
-# start. Its replies, its conversation comments and the empty reviews GitHub makes
-# of them are left out; Tom's own conversation comments go with them, and his
-# inline ones still count.
+# its own. What does is the marker (PQ_AGENT_MARK), which agents and pq's reports
+# end their comments with, and time. Anyone but the author counts, bots never; the
+# author counts when a comment is unmarked and was not made inside a window of the
+# code reviewer, whose inline comments are posted unmarked from the same account
+# (review_windows). Either way only what arrived after PQ_WATCH_SINCE, and the
+# author's only after PQ_WATCH_MINE_SINCE as well, stamped when the review gate
+# opens, or on the first tick that saw a task already past it: agents of pull
+# requests already open had posted unmarked replies before they knew the marker.
+# While the review gate has the agent's turn nothing is prompted; what was said
+# meanwhile is handed over after it. Anyone who can comment on the repository
+# can therefore instruct its agents, as was already true of other people.
 #
 # Each condition is asked about once. CI's fingerprint is the head commit and
 # the failed runs, so a push or a rerun that fails again is a new failure and
@@ -6565,24 +7226,40 @@ watch_detail() {                        # repo pr -> the line, or nothing when g
 # Feedback from a person on the pull request since SINCE: count<TAB>who<TAB>newest,
 # or 0 and nothing when there is none - see the section head for what counts.
 # Three reads, every page of each. Nothing at all when gh cannot say, which is
-# not the same answer as 0.
-watch_feedback() {                      # repo pr since author -> count<TAB>logins<TAB>newest
-  local repo=$1 pr=$2 since=$3 author=$4 inline issue reviews
+# not the same answer as 0. MINE is the stamp the author's own unmarked comments
+# count after (the later of it and SINCE), and WINDOWS the code reviewer's
+# `start-end` epoch pairs (review_windows), inside which an unmarked comment from
+# the author is the reviewer's, not Tom's. GATE is when the first gate prompt sent
+# the agent through every inline comment: inline ones before it are already answered.
+watch_feedback() {                      # repo pr since author mine windows gate -> count<TAB>logins<TAB>newest
+  local repo=$1 pr=$2 since=$3 author=$4 mine=${5:-} wins=${6:-} gate=${7:-} inline issue reviews
+  [ -n "$mine" ] || mine=$since
+  [[ "$mine" < "$since" ]] && mine=$since
   inline=$(cd "$repo" 2>/dev/null && gh api --paginate "repos/{owner}/{repo}/pulls/$pr/comments" 2>/dev/null) || return 1
   issue=$(cd "$repo" 2>/dev/null && gh api --paginate "repos/{owner}/{repo}/issues/$pr/comments" 2>/dev/null) || return 1
   reviews=$(cd "$repo" 2>/dev/null && gh api --paginate "repos/{owner}/{repo}/pulls/$pr/reviews" 2>/dev/null) || return 1
-  jq -nr --arg since "$since" --arg author "$author" \
+  jq -nr --arg since "$since" --arg mine "$mine" --arg author "$author" --arg mark "$PQ_AGENT_MARK" --arg wins "$wins" --arg gate "$gate" \
      --slurpfile inline <(printf '%s' "$inline") --slurpfile issue <(printf '%s' "$issue") \
      --slurpfile reviews <(printf '%s' "$reviews") '
     def person: (.user.type // "") != "Bot" and ((.user.login // "") | endswith("[bot]") | not);
     def other: (.user.login // "") != $author;
-    ( [ ($inline | add // [])[]  | select(person and .created_at > $since and (.in_reply_to_id == null or other))
+    ($wins | split(" ") | map(select(. != "") | split("-") | map(tonumber))) as $w |
+    # an author comment is a person when unmarked, outside every reviewer window and after MINE
+    # The reviewer posts top-level inline comments and review bodies, so only those
+    # are excused inside its windows; a reply or a conversation comment is a person.
+    def tom($at; $windowed): (other | not) and (((.body // "") | contains($mark)) | not) and ($at > $mine)
+                  and ($windowed | not or (($at | fromdateiso8601) as $t | [ $w[] | select($t >= .[0] and $t <= .[1]) ] | length == 0));
+    def theirs($at): other and $at > $since;
+    ( [ ($inline | add // [])[]  | select(person and ($gate == "" or .created_at > $gate)
+                                           and (theirs(.created_at) or tom(.created_at; .in_reply_to_id == null)))
                                   | {at: .created_at, who: .user.login} ]
-    + [ ($issue | add // [])[]   | select(person and other and .created_at > $since)
+    + [ ($issue | add // [])[]   | select(person and (theirs(.created_at) or tom(.created_at; false)))
                                   | {at: .created_at, who: .user.login} ]
-    + [ ($reviews | add // [])[] | select(person and other and (.submitted_at // "") > $since
-                                           and (.state == "CHANGES_REQUESTED" or ((.body // "") != "")))
-                                  | {at: .submitted_at, who: .user.login} ] ) as $all
+    + [ ($reviews | add // [])[] | (.submitted_at // "") as $at
+                                  | select(person and $at != ""
+                                           and (.state == "CHANGES_REQUESTED" or ((.body // "") != ""))
+                                           and (theirs($at) or tom($at; true)))
+                                  | {at: $at, who: .user.login} ] ) as $all
     | [ ($all | length), ([ $all[].who ] | unique | join(", ")), ([ $all[].at ] | max // "") ] | @tsv'
 }
 
@@ -6618,26 +7295,35 @@ or force-pushing a ready pull request. $tail" ;;
       printf '%s' "${sync}CI failed on pull request #$pr: $what. \
 Read why (gh pr checks $pr, then gh run view <run> --log-failed for each failed run), fix the cause and push. \
 If a failure has nothing to do with this change and is a flaky test, rerun only the failed jobs \
-(gh run rerun <run> --failed) and say so in a comment on the pull request. $tail" ;;
+(gh run rerun <run> --failed) and say so in a comment on the pull request.$(agent_mark_sentence) $tail" ;;
     review)
-      printf '%s' "${sync}There is new review feedback on pull request #$pr since it was marked ready, from $what. \
+      printf '%s' "${sync}There is new review feedback on pull request #$pr, from $what. \
 Read all of it (gh api repos/{owner}/{repo}/pulls/$pr/comments for the inline threads, gh pr view $pr --comments for the rest) \
-and answer each point: fix it, push, and mark its thread resolved, or reply on its thread with your reasoning \
-and leave it unresolved. Leave none unanswered. $tail" ;;
+and answer each point on GitHub. For an inline comment: fix it, push, and answer on its thread, resolving the thread when you \
+fixed it, or reply with your reasoning and leave it unresolved. For a conversation comment or a review: one conversation \
+comment that quotes it and says what you did and in which commit. Leave none unanswered.$(agent_mark_sentence) $tail" ;;
   esac
 }
 
 # One task, one tick. Every write is gated on `dry` at its own site, as the review
 # gate's are.
 watch_task() {                          # task_dir dry
-  local d=$1 dry=$2 slug repo branch num prstate draft pr since detail pstate
-  [ "$(st "$d" PQ_REVIEW)" = ready ] || return 0
+  local d=$1 dry=$2 slug repo branch num prstate draft pr since detail pstate ready=""
   [ -z "$(st "$d" PQ_REAPED)" ] || return 0
+  # Feedback is watched while the pull request is open, a draft too; CI and
+  # conflicts only once it is ready. The review gate has the agent's turn while it
+  # runs, so nothing is prompted then: what was said meanwhile is handed over
+  # after it, which is why PQ_WATCH_SINCE does not move with a gate prompt.
+  case "$(st "$d" PQ_REVIEW)" in
+    ready) ready=1 ;;
+    ""|lapsed|skipped) ;;
+    *) return 0 ;;
+  esac
   slug=$(slug_of "$d"); repo=$(hdr "$d/plan.md" repo); branch=$(hdr "$d/plan.md" branch)
   num=""; prstate=""; draft=""
   IFS=$'\t' read -r num prstate draft <<<"$(pr_get "$repo" "$branch")"
-  # Merged or closed is reap's; a draft is back in its author's hands; no row this
-  # tick is nothing to judge. None of them costs a call. A settled pull request
+  # Merged or closed is reap's; no row this
+  # tick is nothing to judge. Neither costs a call; a draft is watched for feedback only. A settled pull request
   # ends the watch, and whatever it had asked or handed over goes with it - left
   # behind, a merged task read `fixing conflict` in `pq ls` for good.
   case "${prstate:-}" in
@@ -6647,14 +7333,26 @@ watch_task() {                          # task_dir dry
       [ -z "$(st "$d" PQ_WATCH_NEEDS)" ] || st_set "$d" PQ_WATCH_NEEDS ""
       return 0 ;;
   esac
-  [ "${prstate:-}" = OPEN ] && [ -z "${draft:-}" ] || return 0
+  [ "${prstate:-}" = OPEN ] || return 0
+  [ -z "${draft:-}" ] || ready=""
   # The restack has the agent's turn - asked this very tick, maybe, on the pane
   # state this one would read as idle.
   [ -z "$(st "$d" PQ_STACK_ASKED)" ] || return 0
   pr=$(st "$d" PQ_PR); [ -n "$pr" ] || pr=$num
-  since=$(st "$d" PQ_WATCH_SINCE)
+  # Two stamps. PQ_WATCH_SINCE is what has been handed over; PQ_WATCH_MINE_SINCE
+  # is when the review gate opened (stamped where reconcile opens it, so a draft's
+  # comments during the gate count), and the author's own unmarked comments only
+  # count after it. A task already past the gate when this arrived has none, and
+  # gets it here on the first tick: the agents of pull requests already open had
+  # posted unmarked replies before they knew the marker, and asking each to answer
+  # itself would be noise.
+  local mine; since=$(st "$d" PQ_WATCH_SINCE); mine=$(st "$d" PQ_WATCH_MINE_SINCE)
+  if [ -z "$mine" ]; then
+    mine=$(now)
+    [ "$dry" = 1 ] || st_set "$d" PQ_WATCH_MINE_SINCE "$mine"
+  fi
   if [ -z "$since" ]; then
-    since=$(now)
+    since=$mine
     [ "$dry" = 1 ] || st_set "$d" PQ_WATCH_SINCE "$since"
   fi
   detail=$(watch_detail "$repo" "$pr") || return 0
@@ -6667,13 +7365,13 @@ watch_task() {                          # task_dir dry
   # A conflict while the layer is held is the restack's to fix, or yours once its
   # parent closed - see stack_holds - so it is not raised here; CI and feedback
   # still are.
-  if [ "$conflict" = 1 ] && ! stack_holds "$d"; then
+  if [ -n "$ready" ] && [ "$conflict" = 1 ] && ! stack_holds "$d"; then
     need=conflict; fp=$(fingerprint "$head" "$baseoid")
-  elif [ "$ci" = fail ]; then
+  elif [ -n "$ready" ] && [ "$ci" = fail ]; then
     need=ci; fp=$(fingerprint "$head" "$jobs"); what=$failed
   else
     local fb n
-    fb=$(watch_feedback "$repo" "$pr" "$since" "$author") || fb=""
+    fb=$(watch_feedback "$repo" "$pr" "$since" "$author" "$mine" "$(review_windows "$d")" "$(st "$d" PQ_WATCH_GATE_AT)") || fb=""
     IFS=$'\t' read -r n what newest <<<"$fb"
     [ "${n:-0}" -gt 0 ] 2>/dev/null && need=review
   fi
@@ -6700,17 +7398,25 @@ watch_task() {                          # task_dir dry
   local handover="" key tries
   key=$(printf 'PQ_WATCH_%s' "$(tr '[:lower:]' '[:upper:]' <<<"$need")")
   tries=$(st "$d" PQ_WATCH_FIXES); tries=${tries:-0}
-  case "$pstate" in noagent|missing) handover="its agent is gone" ;; esac
-  if [ -z "$handover" ] && [ "$need" != review ]; then
+  if [ "$need" != review ]; then
     if [ "$(st "$d" "$key")" = "$fp" ]; then handover="its agent looked and left it as it was"
     elif [ "$tries" -ge "$WATCH_FIXES" ]; then handover="its agent has had $tries goes at fixing it"; fi
   fi
+  case "$pstate" in noagent|missing)
+    # Brought back only when this would really be prompted; its prompt goes on
+    # a later tick, once it reads idle.
+    if [ -z "$handover" ] && agent_revivable "$d"; then
+      [ "$dry" = 1 ] && { msg "would resume $slug's agent - #$pr needs it"; return 0; }
+      agent_revive "$d"; return 0
+    fi
+    [ -n "$handover" ] || handover="its agent is gone" ;; esac
   local word
   case "$need" in ci) word="CI is failing on it" ;; conflict) word="it has merge conflicts" ;; review) word="it has new review feedback" ;; esac
+  local lead="is marked ready"; [ -n "$ready" ] || lead="is open"
   if [ -n "$handover" ]; then
     [ "$dry" = 1 ] && { msg "would leave $slug's #$pr to you - $word and $handover"; return 0; }
     [ "$(st "$d" PQ_WATCH_NEEDS)" = "$need" ] || { st_set "$d" PQ_WATCH_NEEDS "$need"
-      warn "$slug: #$pr is marked ready, but $word and $handover - look at it"; }
+      warn "$slug: #$pr $lead, but $word and $handover - look at it"; }
     return 0
   fi
 
@@ -6745,7 +7451,7 @@ watch_task() {                          # task_dir dry
       if [ "$need" = review ]; then st_set "$d" PQ_WATCH_SINCE "$newest"
       else st_set "$d" "$key" "$fp"; st_set "$d" PQ_WATCH_FIXES "$(( tries + 1 ))"; fi
       [ -z "$(st "$d" PQ_WRAPUP_SINCE)" ] || st_set "$d" PQ_WRAPUP_SINCE ""
-      msg "$slug: #$pr is marked ready, but $word - asked its agent to deal with it" ;;
+      msg "$slug: #$pr $lead, but $word - asked its agent to deal with it" ;;
     2)
       [ "$(st "$d" PQ_WATCH_WAIT)" = blocked ] || { st_set "$d" PQ_WATCH_WAIT blocked
         msg "$slug: the agent is on a dialog - telling it that $word waits for you to answer it"; } ;;
@@ -7451,8 +8157,29 @@ cmd_tick() {
   return $rc
 }
 
+# Every one of these is named for the pid that wrote it and is removed by that
+# process on its normal way out (repo_base_reset, the pr_load_all callers, the
+# dispatch, shielded, after_json, cmd_ls, the tick's own passes, task_stage).
+# What reaches no such line - a `die` between a load and its reset, a kill, a
+# reboot - leaves its file behind for good, so the tick sweeps the ones whose
+# process is gone. A live pid's files are never touched: they are another pq's
+# working memory.
+sweep_stray() {
+  local f pid
+  for f in "$PQ_HOME"/.base.* "$PQ_HOME"/.basefetch.* "$PQ_HOME"/.prall.* \
+           "$PQ_HOME"/.pr.* "$PQ_HOME"/.out.* "$PQ_HOME"/.rc.* "$PQ_HOME"/.afterjson.* \
+           "$PQ_HOME"/.ls.* "$PQ_HOME"/.after.* "$PQ_HOME"/.wtrm.* "$PQ_HOME"/.wtstop.* \
+           "$PQ_HOME"/.wterr.* "$PQ_HOME"/.add.*; do
+    [ -e "$f" ] || continue
+    pid=${f##*/}; pid=${pid#.*.}; pid=${pid%%.*}
+    case "$pid" in ''|*[!0-9]*) continue ;; esac
+    kill -0 "$pid" 2>/dev/null || rm -rf "$f"
+  done
+}
+
 tick_body() {                           # cap dry
   local cap=$1 dry=$2
+  [ "$dry" = 1 ] || sweep_stray
   pidx_load
   # The tick is the converging path, so it is the one that may refresh a base's
   # remote-tracking ref - see base_fetch. Bounded and best-effort there; a
@@ -7508,6 +8235,8 @@ tick_body() {                           # cap dry
           # `review gate` section for what happens to it from the next pass on.
           # So does the security reviewer's ladder, for a plan that asked.
           st_set "$d" PQ_REVIEW pending
+          # Tom's own unmarked comments count from here (see watch_task).
+          st_set "$d" PQ_WATCH_MINE_SINCE "$(now)"
           [ "$(hdr "$d/plan.md" security)" = yes ] && st_set "$d" PQ_SECURITY pending
           visual_wanted "$d" && st_set "$d" PQ_VISUAL pending
           local spent; spent=$(cost_total "$d")
@@ -7531,8 +8260,15 @@ tick_body() {                           # cap dry
       local pstate; pstate=$(pane_state "$(task_pane "$d")")
       [ "$dry" = 1 ] || [ "$pstate" = missing ] || check_quiet "$d"
       case "$pstate" in
-        missing) warn "$slug: its workspace is gone and no PR exists - look at it, then: pq rm $slug" ;;
-        noagent) warn "$slug: the agent exited without opening a PR - look at the pane, or: pq rm $slug" ;;
+        missing|noagent)
+          # The conversation is the most to lose here. The resumed agent has no
+          # prompt waiting: it reads idle, and the quiet check knocks on it.
+          if agent_revivable "$d"; then
+            [ "$dry" = 1 ] && { msg "would resume $slug's agent"; continue; }
+            agent_revive "$d" && continue
+          fi
+          if [ "$pstate" = missing ]; then warn "$slug: its workspace is gone and no PR exists - look at it, then: pq rm $slug"
+          else warn "$slug: the agent exited without opening a PR - look at the pane, or: pq rm $slug"; fi ;;
       esac
     done
   fi
@@ -7658,6 +8394,9 @@ tick_body() {                           # cap dry
     d=${d%/}
     v=""
     [ -f "$d/after" ] && v=$(after_check "$d")
+    # A held task is waiting too, once its dependency (if any) is met: the
+    # hold is then the one thing stopping it, and fill skips it on that word.
+    if [ -f "$d/hold" ]; then case "${v:-met}" in met|stack\ *) v=held ;; esac; fi
     [ -n "$v" ] && printf '%s\t%s\n' "$d" "$v" >> "$afterpass"
   done
   # Eligible is not waiting: `stack` is a task that builds on a pull request
@@ -7692,6 +8431,9 @@ tick_body() {                           # cap dry
       verdict=$(awk -F'\t' -v d="$d" '$1 == d { print $2; exit }' "$afterpass")
       case "${verdict:-met}" in
         met|stack\ *) ;;
+        held)
+          [ "$dry" = 1 ] && msg "would skip $slug - held: $(head -n1 "$d/hold") (pq release $slug)"
+          continue ;;
         on\ *)
           [ "$dry" = 1 ] && msg "would skip $slug - waiting for ${verdict#on } to be marked ready"
           continue ;;
@@ -7859,13 +8601,15 @@ main() {
   case "${1:-}" in
     add)        shift; cmd_add "$@" ;;
     after)      shift; cmd_after "$@" ;;
+    release)    shift; cmd_release "$@" ;;
+    submit)     shift; cmd_submit "$@" ;;
     tick)       shift; cmd_tick "$@" ;;
     run)        shift; cmd_run "$@" ;;
     cap)        shift; cmd_cap "$@" ;;
     ls)         shift; cmd_ls "$@" ;;
     rm)         shift; cmd_rm "$@" ;;
     evidence)   shift; cmd_evidence "$@" ;;
-    *) die "usage: pq {add | after <task> [<task|branch> | --clear] | ls [--all] [--json] | tick [--dry-run] | run | cap [N] | rm <task> | evidence [task]}" ;;
+    *) die "usage: pq {add | after <task> [<task|branch> | --clear] | release <task> | submit <manifest> | ls [--all] [--json] | tick [--dry-run] | run | cap [N] | rm <task> | evidence [task]}" ;;
   esac
 }
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; fi

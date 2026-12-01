@@ -231,6 +231,7 @@ has "$OUT" "finished fresh - #42 draft (\$3.40 so far)" "the log line says what 
 D=$(ls -d "$PQ_HOME"/done/*-fresh); D=${D%/}
 [ -d "$D" ] && ok || bad "the task reaches done/"
 eq "$(st "$D" PQ_REVIEW)" "pending" "and its gate is opened"
+[ -n "$(st "$D" PQ_WATCH_MINE_SINCE)" ] && ok || bad "and Tom's comment watch is stamped from there"
 eq "$(st "$D" PQ_PR)" "42" "alongside the PR number"
 eq "$(readlink "$PQ_HOME/tasks/$(basename "$D")")" "$D" "the stable link now points into done/"
 review_settled "$D" && bad "pending is not settled" || ok
@@ -699,9 +700,12 @@ review_task "$Z" 0 >/dev/null 2>&1
 PID=$(st "$Z" PQ_REVIEW_PID)
 kill -KILL -- "-$PID" 2>/dev/null; sleep 0.3
 rm -f "$Z/review.rc"
+# Launched long ago, and noticed only now: its window must still end at the timeout.
+LAUNCH=$(( $(epoch) - 5 * PQ_REVIEW_TIMEOUT )); st_set "$Z" PQ_REVIEW_AT "$LAUNCH"
 review_task "$Z" 0 >"$PQ_HOME/.out" 2>&1
 eq "$(st "$Z" PQ_REVIEW)" "pending" "a reviewer that died without an exit code is a failed try"
 has "$(cat "$PQ_HOME/.out")" "gone without leaving an exit code" "said"
+eq "$(review_windows "$Z")" " $LAUNCH-$((LAUNCH + PQ_REVIEW_TIMEOUT))" "a vanished try's window ends at the timeout, not when a tick noticed"
 mode ok
 
 echo "== agent_blocked: the follow-up waits, says so once, and lands later ==" >&2

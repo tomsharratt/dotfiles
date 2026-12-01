@@ -166,8 +166,10 @@ echo "== the agent is started and prompted through herdr's agent API ==" >&2
 eq "$(herdr_calls)" "agent start;agent prompt;" "exactly one start, then one prompt, and nothing typed into the pane"
 grep -q "^pane	send-text" "$HERDR_LOG" && bad "nothing may be typed into the pane any more" || ok
 H="$PQ_HOME/tasks/$(basename "$D")"
-eq "$(start_line)" "agent start first --kind claude --pane w1:p1 --timeout 60000 -- --model sonnet --effort xhigh --settings $H/settings.json" \
-  "the start names the agent after the slug and passes model, effort and the settings, through the stable path, after --"
+SID=$(st "$D" PQ_SESSION)
+[ -n "$SID" ] && ok || bad "the session id chosen at dispatch is recorded, for a later resume"
+eq "$(start_line)" "agent start first --kind claude --pane w1:p1 --timeout 60000 -- --session-id $SID --model sonnet --effort xhigh --settings $H/settings.json" \
+  "the start names the agent after the slug and passes the session, model, effort and the settings, through the stable path, after --"
 [ -f "$D/settings.json" ] && ok || bad "settings.json should be written at dispatch"
 eq "$(jq -r '.hooks | keys | join(",")' "$D/settings.json")" "PermissionRequest,PostToolUse,Stop,StopFailure,UserPromptSubmit" "with a hook for each lifecycle event"
 has "$(cat "$D/settings.json")" "$H/agent.json" "each writing the agent's record through the stable path"

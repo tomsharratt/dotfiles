@@ -13,6 +13,8 @@ Personal dotfiles for macOS. Manages:
 - `~/.local/bin/pq` - plan queue: holds Claude Code plans and runs them as unattended implementer sessions, one worktree each, via `wt`.
 - `~/.claude/settings.json` - Claude Code settings. Agent status now comes from Herdr's built-in Claude integration (`herdr integration install claude`), which installs a `SessionStart` hook. Git-tracked for reference but applied manually - `install.sh` does not touch `~/.claude`.
 - `~/.claude/skills/design-review` - the `/design-review` skill: an independent review of a built UI against its design, run by `pq` on every pull request built from a design that draws a screen, and usable on its own. Applied manually, as a symlink: `ln -s ~/projects/dotfiles/.claude/skills/design-review ~/.claude/skills/design-review`.
+- `~/.claude/skills/{pq-planning,feature-plan,bug-plan,tweak-plan,queue}` - the planning skills: `/feature-plan`, `/bug-plan` and `/tweak-plan` plan in the desktop app's Code tab as a Claude Doc, and `/queue` (only Tom can start it) writes the plan files and manifest and runs `pq submit`; `pq-planning` is shared and hidden from the slash menu.
+  Applied manually, as symlinks: `for s in pq-planning feature-plan bug-plan tweak-plan queue; do ln -s ~/projects/dotfiles/.claude/skills/$s ~/.claude/skills/$s; done`.
 - `AGENTS.md` - global agent instructions, read by Claude Code via the `~/.claude/CLAUDE.md` symlink (mirrors `~/AGENTS.md`). Git-tracked for reference but applied manually - the sync scripts don't touch it.
 - Hack Nerd Font.
 
@@ -196,10 +198,12 @@ Branch *lookups* are keyed on the repo as well as the name, but a task's slug is
 
 ```
 pq add                   pick a plan not yet added and add it; asks model, effort, what to build on and, for a design plan, the design file;
-                         reads the plan's Kind:, Review: and Budget: lines - the next tick names it
+                         reads the plan's Kind:, Review:, Budget:, Model:, Effort: and Hold: lines - the next tick names it
 pq after <task>          what a task builds on or waits for, and where that stands
 pq after <task> T        set it, for a task still in queue/ - replacing any it had
 pq after <task> --clear  drop it
+pq submit <manifest>     queue a planning session's whole series, in order, from its manifest (what `/queue` runs); asks nothing
+pq release <task>        let a held task go - one whose plan says `Hold: <reason>` - and say what it still waits for
 pq ls [--all] [--json]   every task, its state, what it is waiting on, and what it has cost
 pq tick [--dry-run]      free finished slots, then fill them from the queue
 pq run                   tick every two minutes until you stop it
@@ -209,6 +213,36 @@ pq evidence [task]       publish a task's screenshots to the pq-evidence branch;
 ```
 
 The fourteen-digit prefix on a task directory is a UTC timestamp and nothing else, and a task's directory is renamed as it moves between states, so commands take the task's slug, or any unique prefix of it.
+
+#### Planning in the desktop app
+
+Tom starts the skill that fits the work in the Code tab, on the repo: `/feature-plan` for a significant feature, `/bug-plan` for a bug fix, `/tweak-plan` for a small change.
+Each investigates, interviews him, and writes the plan as a Claude Doc (with design artifacts as needed) he corrects by commenting.
+None of them ever queues: `/queue` does, and only he can start it.
+It writes the series' plan files and a manifest from the doc, and runs `pq submit <manifest>`; running it again later queues only what is new.
+`pq submit` is for that skill, not for typing: it asks nothing, needs no terminal, and prints what it queued, or every error it found, for the session to read.
+
+```json
+{
+  "title": "Account takeover containment",
+  "after": "/Users/tom/.claude/plans/an-earlier-plan.md",
+  "queue": ["/Users/tom/.claude/plans/sec-1-first.md", "/Users/tom/.claude/plans/sec-2-second.md"],
+  "notes": ["/Users/tom/.claude/plans/sec-runbook.md"]
+}
+```
+
+`queue` is the line, in order, each entry building on the one before it exactly as the wizard's "build on which?" would decide: a stack in the same repo, a wait for merge across repos or after a design task.
+`after` is optional: the source plan of an existing task whose pull request has not settled and that nothing builds on yet, which the first entry builds on.
+It is read only while nothing from the series has been queued.
+`notes` are runbooks and the like: never queued, and hidden from `pq add`'s picker, like every `queue` path.
+A single-pull-request plan is a manifest of one.
+
+Each entry's own lines say the rest: `Review:`, `Model:` and `Effort:` are required, `Budget:`, `Kind: design`, `Design file:` and `Hold:` as for `pq add`, and `Repo: <absolute path of its main checkout>` for a plan in another repository (otherwise the repo `pq submit` runs in).
+Every problem is found before anything is queued, and any one queues nothing.
+
+The series is identified by the manifest's path, and `$PQ_HOME/series/<id>/queued` remembers what was queued from it.
+Submitting the same manifest with entries appended queues only the new ones, the first on the last earlier task still around; an entry already added by `pq add` is adopted, not queued twice; and one removed with `pq rm` is not queued again.
+The tasks land in `new/` as `pq add` would leave them, and the next tick names and dispatches them.
 
 #### Picking a plan
 
@@ -249,6 +283,7 @@ Outside any repo it asks which of the repos pq already knows.
 Esc or Ctrl-C at any question stops the add, and nothing is written.
 
 The last answer is the end of `pq add`: the task is written to `new/` and the command exits, so the herdr popup it runs in (`prefix+t`) closes at once.
+Each tick first removes the small per-process files (`.base`, `.basefetch`, `.prall`, `.pr`, `.out`, `.rc`, `.afterjson`, `.ls`, `.after`, `.wtrm`, `.wtstop`, `.wterr` and `.add`, each suffixed with the pid) that a `pq` process killed mid-run left in `$PQ_HOME`; a live process's are never touched, and a `--dry-run` tick removes nothing.
 Naming takes a Haiku call and, when the name turns out to be taken, git and forge lookups and a second call - seconds of spinner for an answer none of the questions depends on - so it is the tick's job instead.
 
 #### Naming
@@ -345,6 +380,13 @@ So a series with screens now starts with a design pull request, and the design i
 The planning session writes that first plan with `Kind: design` and `Review: visual` on their own lines (`AGENTS.md` asks for both), and still draws the artifact during the interview and cites it in every plan of the series, as above.
 `pq add` reads `Kind: design` by pattern, the way it reads `Review:`, into the header as `kind: design`, and asks nothing more; any other kind, or none, writes no `kind:` line at all.
 A design plan that names no tier is `review: visual` rather than deep, and the add says where that came from.
+
+A plan also says which model and effort its planner suggests, on lines of their own: `Model: sonnet | opus | fable` and `Effort: low | medium | high | xhigh | max`.
+`pq add` reads them by pattern and starts each wizard question on them (then on `PQ_DEFAULT_MODEL` and `PQ_DEFAULT_EFFORT`), so Enter takes the suggestion; any other value is no suggestion.
+A `Hold: <reason>` line says the plan must wait for something outside pq, such as a deploy.
+`pq add` writes the reason to the task's `hold` file, fill skips the task, `pq ls` reads `held: <reason>` (counted into "needs you" once its dependency is met and the hold is all that stops it) and `--json` carries `hold`.
+`pq release <task>` drops the hold, and says what the task still waits for, if anything.
+It refuses a task that is not held or has already started.
 
 Its contract replaces the design-fidelity section with one for building the design.
 It asks for every artboard and every state the design shows - empty, loading, error, hover, each variant - built as the app's real components, reusing the ones it already has, each with a preview: in supercast a ViewComponent with its preview under `spec/components/previews`, browsed in Lookbook.
@@ -612,8 +654,9 @@ One line, because a real review is never that short, while a review of rate-limi
 What follows is an ordinary failed try with `limit` for its result: it is retried after ten minutes, then given up on, and the follow-up says the reviewer hit the usage limit and asks for a self-review.
 A security reviewer's limit line is never posted on the pull request as its report.
 
-A gate that nobody is going to close is `lapsed`: the agent has exited, or has sat idle past the wrap-up grace with the draft still open.
+A gate that nobody is going to close is `lapsed`: the agent has sat idle past the wrap-up grace with the draft still open, or it has exited and could not be resumed (see "Resuming a gone agent").
 That is warned about once, counts into "needs you", and reads `review lapsed` in `pq ls` - the comments are there, and resolving them is yours.
+An agent that is gone when its follow-up is due is resumed first, and the follow-up goes to it on the next tick.
 
 #### The second review
 
@@ -715,18 +758,23 @@ Its report is saved as `visual.md` - the stem is `visual`, since `design` is alr
 A design review that does not happen asks the implementer to compare its screens against the design once more itself.
 `pq ls` reads `design review 4m` while the gate waits on it, and `design review failed` if it did not happen; `--json` carries `visual`, which reads `skipped` for a pull request that draws nothing as it does for one that was STUCK or settled, and `visual_result`, and the cost ledger a `visual` part.
 
-#### Watching a ready pull request
+#### Watching a pull request
 
 The review gate ends when the implementer marks its pull request ready, and for a long time that was the last thing `pq` said to it.
 What happens to a pull request after that - CI failing, the base moving until it conflicts, a person leaving review comments - was left for whoever looked next, which was you typing into the pane: "The CI is failing, maybe just flakey", "can you resolve the merge conflicts on the PR".
-So a task whose gate reached `ready` is still watched while its pull request is open and not a draft, and its agent is prompted about the one thing most in the way of a merge:
+So a task is watched while its pull request is open - a person's comments, a draft included once its review gate is over, and CI and conflicts once its gate reached `ready` and it is not a draft - and its agent is prompted about the one thing most in the way of a merge:
 
 - **conflict** - the pull request no longer merges into its base; the agent is told to rebase onto it and push with `--force-with-lease --force-if-includes`, never to merge it in, since any ready pull request can become the bottom of a stack and a merge commit would stop the stack merging - and, for an agent dispatched before its contract said so, that this replaces the old rule against rewriting a ready pull request; a stacked task is told to move only its own layer, `git rebase --onto <base head> <fork>`, since the layer below may have been rebased itself, and pq records that head as its new fork point
 - **ci** - every check has finished and at least one failed; the prompt names each failed check and its run, and says how to rerun a job that is flaky rather than broken
-- **review** - a person has left feedback since the pull request was marked ready: a new inline thread, a reply from someone other than the author, a review with a verdict or a body, or a comment on the conversation
+- **review** - a person has left feedback: an inline comment or a reply under one, a review with a verdict or a body, or a comment on the conversation; the agent answers each on GitHub, an inline one on its thread (resolving it when fixed) and the rest with one conversation comment that quotes it and says what was done and in which commit
 
 Every comment `pq`'s own agents post is made from the account that opened the pull request, and so is anything you write yourself, so the author alone cannot tell a person from an agent.
-Time and shape can: only what arrived after the watch began counts, bots never do, and from the author only a new inline thread counts, which an implementer answering review never starts - so your own inline comments are picked up, and your conversation comments are not.
+The marker can: agents end every comment they post with `<!-- pq:agent -->` on a line of its own (their contract says so, and so does every prompt `pq` sends that leads to a post, for agents dispatched before it did), and so do the security and design reports `pq` posts.
+Any unmarked comment from the author's account is yours - an inline comment, a reply on a thread, a conversation comment, a review body - except a top-level inline comment or review body made while the code reviewer was running, since it posts those unmarked from the same account; `pq` records each reviewer try's window for that.
+Bots never count.
+Only what arrived after the watch began counts, and for the author's own unmarked comments only after the review gate opened (or, for a task already past it, the first tick that saw it), so pull requests already open when this arrived are not asked about the replies their agents posted earlier.
+Nothing is prompted while the review gate has the agent's turn, so a draft is watched once its gate is over, and what was said meanwhile is handed over then.
+Anyone who can comment on the repository can instruct its agents this way, as was already true of other people.
 
 Each condition is asked about once, and only of an idle agent that is not on a dialog.
 A CI failure's fingerprint is the head commit and the failed jobs, so a push or a rerun that fails again is a new failure and a new prompt, while the same failure sitting there is not.
@@ -734,6 +782,22 @@ An agent that comes back from a failure without a new commit or a rerun, one tha
 While the agent is on it, the row reads `fixing ci`, `fixing conflict` or `answering review`.
 A stacked task whose layer below has moved is not prompted about a conflict at all while its restack is due, since the restack is the fix (see "Building on another task"); its row reads `restacking`, `restack` or `parent closed` instead.
 An agent whose slot had already been released takes it back while it works, so the cap can be passed by one for as long as a fix takes - the same soft overshoot the review follow-up accepts, since fixing a pull request that is about to merge is worth more than starting the next task a turn sooner.
+
+#### Resuming a gone agent
+
+A herdr restart, a reboot or a closed workspace leaves a task whose agent is gone while its worktree, branch and pull request are fine.
+Handing that to you loses the conversation, so wherever `pq` would hand a task over because "its agent is gone" - the watch, the review gate's follow-up, second review and finish prompt, and the restack - it brings the agent back first and prompts it on the next tick, once it reads idle.
+Dispatch starts the implementer with `--session-id <uuid>` and records it as `PQ_SESSION`; a task dispatched before that uses the newest implementer session in its `cost/` ledger.
+Where the pane reads `noagent` the agent is started again in that pane; where it reads `missing`, `herdr workspace create --cwd <worktree>` opens a new workspace and the new `PQ_WORKSPACE` and `PQ_PANE` are recorded.
+Either way it is `claude --resume <session>` with the task's own model, effort and settings, so the conversation and its system prompt come back whole, and the run log says `resumed <slug>'s agent (session <id>) in a new workspace` or `in its pane`.
+A reaped task, a gone worktree, a settled pull request or a task with no session id is never revived.
+Two tries (`PQ_REVIVES`), then the hand-over reads as before; the count starts over once the resumed agent has proved itself, by a prompt landing or by its hooks writing a record after the resume.
+It is only revived when the need would really be prompted: a condition its agent already had its goes at is handed over without a resume.
+The agent's last hook record is rewritten as idle on a resume (unless it already says idle, the evidence that the gate's follow-up was answered), and an unsent nudge or wrap-up clock from before the restart is cleared, so a stale permission dialog does not keep it reading blocked.
+A pane whose shell is not at the worktree root is left to you rather than resumed from the wrong directory or given a second workspace beside the task's own; a workspace opened for a resume that then fails is closed.
+A task still short of its pull request is resumed as well, and the quiet check knocks on it once it reads idle.
+At the review gate the very prompt it was last given is sent again once it is back, unless it had already answered.
+A revived agent counts as live for the cap, the same soft overshoot the watch already accepts.
 
 #### The review tier
 
@@ -761,7 +825,7 @@ App lines are the lines added outside tests and outside generated files and lock
 The 400 cap is a constant; the budget a plan states is what planning splits work by, about 300 app lines per pull request, and it is only reported against here.
 
 The tier is shown where you triage: the label, a line `pq` owns at the very top of the description - `**Review: deep** - planned skim, 1 migration, 165 of 200 budgeted app lines` - found again by its trailing `<!-- pq:tier -->` marker so it is replaced rather than repeated, and the PR column of `pq ls`, which reads `#7344 deep` where it read `#7344 open` (`skim oversize` when it is both).
-`pq ls --json` carries `tier`, `tier_why`, `app_lines`, `oversize`, `plan_review` and `budget`.
+`pq ls --json` carries `tier`, `tier_why`, `app_lines`, `oversize`, `plan_review`, `budget` and `source` (the plan file the task was added from).
 It is worked out on the first tick the pull request is open, not a draft and past its gate, and again whenever its head moves - the tick's own pull request lookup carries the head commit, so a pull request that has not moved costs no call at all.
 The labels are created in a repository the first time an edit finds one missing.
 A failure to read the files or threads, or to label, is warned about once and tried again on the next tick.
