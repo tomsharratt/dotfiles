@@ -34,7 +34,7 @@ mkdir -p "$HOME"
 printf 'run.sh: test root %s (HOME=%s PQ_HOME=%s PQ_PLANS_DIR=%s)\n' "$RUN_ROOT" "$HOME" "$PQ_HOME" "$PQ_PLANS_DIR" >&2
 
 rc=0
-for f in "$HERE"/pq-*.sh "$HERE"/wt-*.sh; do
+for f in "$HERE"/pq-*.sh "$HERE"/wt-*.sh "$HERE"/install-*.sh; do
   [ -f "$f" ] || continue
   printf -- '── %s ──\n' "$(basename "$f")"
   bash "$f" || rc=1

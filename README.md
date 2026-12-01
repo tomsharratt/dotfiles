@@ -11,10 +11,9 @@ Personal dotfiles for macOS. Manages:
 - `~/.local/bin/wt` - worktree workflow backend: creates an isolated worktree (its own database, redis db, url and port) through Herdr, provisions it, and starts the dev server + Claude on it. Project-agnostic; the per-project steps live in profiles.
 - `~/.config/wt/profiles/<repo>.sh` - per-project provisioning + dev-server steps for `wt` (e.g. `supercast.sh`, `supercast-ios.sh`, `supercast-android.sh`).
 - `~/.local/bin/pq` - plan queue: holds Claude Code plans and runs them as unattended implementer sessions, one worktree each, via `wt`.
-- `~/.claude/settings.json` - Claude Code settings. Agent status now comes from Herdr's built-in Claude integration (`herdr integration install claude`), which installs a `SessionStart` hook. Git-tracked for reference but applied manually - `install.sh` does not touch `~/.claude`.
-- `~/.claude/skills/design-review` - the `/design-review` skill: an independent review of a built UI against its design, run by `pq` on every pull request built from a design that draws a screen, and usable on its own. Applied manually, as a symlink: `ln -s ~/projects/dotfiles/.claude/skills/design-review ~/.claude/skills/design-review`.
-- `~/.claude/skills/{pq-planning,feature-plan,bug-plan,tweak-plan,queue}` - the planning skills: `/feature-plan`, `/bug-plan` and `/tweak-plan` plan in the desktop app's Code tab as a Claude Doc, and `/queue` (only Tom can start it) writes the plan files and manifest and runs `pq submit`; `pq-planning` is shared and hidden from the slash menu.
-  Applied manually, as symlinks: `for s in pq-planning feature-plan bug-plan tweak-plan queue; do ln -s ~/projects/dotfiles/.claude/skills/$s ~/.claude/skills/$s; done`.
+- `~/.claude/settings.json` - Claude Code settings. Agent status now comes from Herdr's built-in Claude integration (`herdr integration install claude`), which installs a `SessionStart` hook. Git-tracked for reference but applied manually - `install.sh` does not touch it, or anything else in `~/.claude` but the skills below.
+- `~/.claude/skills/design-review` - the `/design-review` skill: an independent review of a built UI against its design, run by `pq` on every pull request built from a design that draws a screen, and usable on its own. Linked by `install.sh`, as every skill under `.claude/skills` is.
+- `~/.claude/skills/{pq-planning,feature-plan,bug-plan,tweak-plan,queue}` - the planning skills: `/feature-plan`, `/bug-plan` and `/tweak-plan` plan in the desktop app's Code tab as a Claude Doc, and `/queue` (only Tom can start it) writes the plan files and manifest and runs `pq submit`; `pq-planning` is shared and hidden from the slash menu. Linked by `install.sh`.
 - `AGENTS.md` - global agent instructions, read by Claude Code via the `~/.claude/CLAUDE.md` symlink (mirrors `~/AGENTS.md`). Git-tracked for reference but applied manually - the sync scripts don't touch it.
 - Hack Nerd Font.
 
@@ -982,13 +981,16 @@ asdf set -u nodejs 22.17.0
 
 ## Install
 
-Sync this repo into `~/.config` and install fonts:
+Sync this repo into `~/.config`, link the Claude Code skills, and install fonts:
 
 ```sh
 ./install.sh
 ```
 
 `install.sh` rsyncs each `.config/<name>` into `~/.config/<name>`, installs the executables under `.local/bin` into `~/.local/bin` (file-by-file, so unmanaged binaries there are left alone), and copies fonts into `~/Library/Fonts` (macOS) or `~/.local/share/fonts` (Linux).
+It links each skill under `.claude/skills` into `~/.claude/skills` (or `$CLAUDE_CONFIG_DIR/skills`), so the checkout it runs from stays the skill's source and an edit here is live in every project without a reinstall.
+Run it from the main checkout, not a worktree, since the links point at wherever it runs from.
+Only links are ever replaced: a real directory in the way is left alone with a warning, and a link into this repo whose skill is gone is pruned, while skills installed other ways are untouched.
 
 ## First-time Neovim setup
 
@@ -1001,6 +1003,7 @@ On first launch, lazy.nvim bootstraps itself and pulls plugins. After that:
 ## Pulling local changes back into the repo
 
 `import.sh` does the reverse of `install.sh` - pulls configs from `~/.config`, executables from `~/.local/bin`, and fonts back into the repo, but only for the files already tracked here (it never expands the managed set).
+Skills need no import: they are links into this repo, so an edit made through `~/.claude/skills` already lands here.
 
 ```sh
 ./import.sh
