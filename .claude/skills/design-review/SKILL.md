@@ -22,7 +22,7 @@ Without a brief, work these out:
 - **The reference.** Design files or directories from the arguments, else the paths on the plan's `Design file:` lines, else design files the pull request body links to.
   The reference is a design board: an HTML page (often `*.dc.html`) drawn as a board of frames, each frame a screen or a state, usually a `<figure>` with a `figcaption` or a heading naming it.
 - **The app.** `--url`, else the worktree's own url (`wt run printenv WT_URL`, or the repository's docs), else ask.
-  Log in the way the repository's docs or seeds say to for development.
+  Log in the way the repository's docs, seeds or browser-testing skill say to for development - supercast's `.claude/skills/browser-test/SKILL.md` reads the emailed login code with its `scripts/login-code.sh`.
   Never use `wt open`: it opens the user's own browser, not yours.
 - **The output directory.** `--out`, else a new one made with `mktemp -d`.
   Write screenshots and notes only there, never inside the repository.

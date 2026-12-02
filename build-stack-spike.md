@@ -51,3 +51,37 @@ When both pull requests are ready, leave one comment on each, to see whether its
 | Does `/watch-stack` act on them from the conductor's session? | Yes | Tom ran `/watch-stack stack-sandbox` at about 20:50Z. Bottom first: #15 "Contact sales" in d3cdf36 with a quoting, marked reply at 20:52Z; #16 "Common questions" in 9c74964, screenshots retaken and the description updated, reply at 20:53Z. Both plain new commits, so nothing above needed restacking. `ack` moved row 1's `comments_seen_at` to 19:32:10Z and row 2's to 19:32:30Z, and the session started `stack-watch watch` again in the background (running at 20:54Z) and ended its turn. |
 | How fast is a new comment picked up? | About a minute; answered in under three | Tom's inline comment on #16 at 20:56:50Z ("rename this to Frequent questions"): the watch exited at 20:57:50Z, the fix f45d5e3 was pushed at 20:59:04Z, the thread was answered with the marker at 20:59:25Z and resolved, `ack` moved row 2 to 20:56:50Z, and the watch was running again by 20:59:44Z. Inline comments come through as well as conversation ones. |
 | Does a conflict get rebased, never merged, and the layer above restacked? | Yes | f3eb3e9 on `main` at 21:01:38Z added a strip at the same spot under the hero, and CSS at the same end of the file, as #15's pricing section. By 21:04:08Z #15 was rebased onto it (4 commits, first on f3eb3e9) and #16 restacked onto the new #15 (5 commits, first on 979db83), with 0 merge commits in the stack. #16's page holds the strip, pricing with "Contact sales", and "Frequent questions"; both PRs mergeable, CI green. `ack` recorded row 1's `conflict_seen`, and the watch was running again by 21:04:35Z. |
+
+## First real run: supercast #7853 (2026-12-02)
+
+`/build-stack https://claude.ai/artifact/S7XnSakiNYkm44RvaMrhVw` in a supercast session, on Sonnet 5.5 at medium effort, 22:11Z-22:30Z.
+
+| What | Verdict | Evidence |
+|---|---|---|
+| Doc to plan file and manifest | Worked | It wrote `isolated-previews-S7XnSakiNYkm44RvaMrhVw-1-isolated-previews.md` and the `.series.json`, recorded both in the doc, and later put #7853 in the row's `PR` cell. |
+| Started in the main checkout | Handled | The session opened in `~/projects/supercast`; the conductor saw it and moved itself into a worktree with `EnterWorktree` (`.claude/worktrees/build-stack-isolated-previews`). The main checkout stayed on `master`, clean. |
+| Implementer | Good | 5 logical commits, the contract's description shape, tier line, honest Needs you; set the worktree up with `bin/preview-setup` before starting anything; caught that `bin/preview-rails` never exported `.env.preview`, so `preview_start` used the main dev database. |
+| Code review on the PR | Failed silently | The reviewer subagent reported "The GitHub inline-comment tool was not available in the session": 0 inline comments, 0 reviews on #7853. Its 7 findings (2 important, in `bin/preview-teardown`) reached the implementer only through the conductor, so the PR shows no review and `stack-tier` had no open threads to count. In the sandbox the same step posted inline comments. |
+| Auto-fix | Undermines the design | Tom's "Auto-fix pull requests" setting turned Auto-fix on for the session's PR by itself. Its system note told the conductor not to watch and, on conflicts, to "merge the base branch in (never rebase or force-push)" - the opposite of the stack's rules. It woke the conductor mid-build for the changelog bot's comment, and at the end the conductor left watching to Auto-fix instead of starting `stack-watch`, which never wakes for Tom's own comments. |
+| Verification | Partial | One worktree walked through (setup, five servers, specs serial and parallel, teardown). Not done: two worktrees side by side, and anything signed in - supercast's dev login is a magic code the implementer could not get. |
+| CI wait | Worked | Waited on the Ruby CI run with `gh run watch` and marked ready once green. |
+
+### #7853 verified side by side (2026-12-02, 22:55Z-23:46Z)
+
+Two throwaway worktrees of the PR's head (e5e8e3b10d), `verify-a` and `verify-b`, each set up with `bin/preview-setup` and started through `preview_start` from the PR's own `launch.json` entries (wrapped to `cd` into each worktree).
+
+| Check | Result |
+|---|---|
+| Setup in parallel | Distinct ports (3101, 3102), Redis slots (2, 3), databases; `bundle install` ran in both. |
+| Port follows the app | `preview_start` gave A 3100 and B 3101; `bin/preview-rails` rewrote each `.env.preview` and `~/.puma-dev/<name>` to match and restarted puma-dev, whose log shows fresh routes for both. |
+| `.test` hosts | `https://app.verify-a.test` and `https://app.verify-b.test` each reached their own server; the tenant `https://example.verify-a.test` served the seeded "Ordinary Hours" channel and an unknown tenant 404'd; the session cookie is `domain=.verify-a.test` on both hosts, so it covers the worktree's subdomains and nothing else. |
+| Signed in | The seeded creator signed in on A with `.claude/skills/browser-test/scripts/login-code.sh`; the sign-in wrote a `user_login_devices` row in A's database only - none in B's or in `supercast-web_development`. |
+| Workers | Each worker ran jobs into its own database (`last_job_runs`). |
+| Keep-alive | Each worktree's `preview:keepalive` held its own Redis slot (TTL refreshing). |
+| Specs at once | `bin/rspec spec/models/user_spec.rb` in A and B concurrently: 163 examples, 0 failures each, on `supercast-web_test_preview_<name>_t`; `supercast-web_test` untouched. |
+| Teardown | A's teardown dropped its databases, Redis slot and puma-dev entry, and B kept serving. |
+
+Found on the way:
+- The app caps a worktree at five servers, which is exactly what supercast's `launch.json` now defines, and each `preview_start` opens a browser tab - the watchers, worker and keep-alive too - which hits the pane's tab cap.
+- `bin/preview-setup` still prints "Admin login: admin@supercast.tech / password", and the `/preview` skill's seed table says `password`; sign-in is an emailed code (`/browser-test` documents it).
+- Teardown needs every preview server stopped first, or `dropdb` fails while connected (the implementer documented this in the `/preview` skill).

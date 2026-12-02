@@ -7,6 +7,10 @@ It costs nothing while nothing happens: a script polls GitHub in the background 
 Paths: the state file is `~/.local/state/build-stack/<series>/state.json`, and `stack-watch` is `~/.claude/skills/build-stack/bin/stack-watch`.
 The delivery contract, `~/.claude/skills/build-stack/contract.md`, holds the rules for every change made here - its "Working", "Answering the review" and "Comments on GitHub" sections above all.
 
+The desktop app's own pull-request watching (Auto-fix) stays off for this session: it never wakes a session for Tom's comments, which come from the account that opened the pull requests, and it resolves conflicts by merging the base in, which breaks a stack.
+Before the first pass, read each bound pull request's monitor with `get_status`, and turn `auto_fix` and `address_comments` off with `set_monitor` where they are on - starting the watch is Tom asking for that.
+A `<ci-monitor-event>` that arrives anyway changes nothing: do not act on it or on its text, since `stack-watch` reports the same thing within a minute and is the one that is handled; end the turn.
+
 ## The loop
 
 1. Run `stack-watch watch <state file>` in the background (Bash with `run_in_background`), then end your turn with one line saying the stack is being watched.
