@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# stack-watch - watch every pull request of a /build-stack series and say, only
+# when there is something to act on, what it is: Tom's comments, a failed CI run,
+# a merge conflict.
+#
+#   stack-watch watch <state.json>   poll until there is something to act on, then
+#                                    print it and exit 0; exit 3 once every pull
+#                                    request has merged or closed
+#   stack-watch check <state.json>   one pass of the same: exit 0 with something
+#                                    to act on, 10 with nothing, 3 when settled
+#   stack-watch ack <state.json>     mark what the last pass found as handled, so
+#                                    it is never reported again
+#
+# Built to run in the background of a Claude session (Bash with
+# run_in_background): it costs nothing while it waits, and the session is woken
+# only when it exits. The session acts, runs `ack`, and starts `watch` again.
+#
+# What a pass reports, per pull request, is printed on stdout as JSON and kept in
+# watch-events.json beside the state file, which is what `ack` applies:
+#
+#   comment    every comment, inline comment and review of Tom's newer than the
+#              row's `comments_seen_at` (or its `ready_at` when it has none).
+#              Tom's: anyone but a bot, and the account that opened the pull
+#              request only when the comment carries no agent marker and was not
+#              made inside one of the row's `review_windows` - the agents and the
+#              reviewers all post from that same account
+#   ci         every check has finished and at least one failed; reported once
+#              per head commit and set of failures (`ci_seen`)
+#   conflict   the pull request no longer merges into its base; once per head and
+#              base (`conflict_seen`)
+#
+# Merged and closed pull requests are skipped. A forge that does not answer is
+# retried by `watch`, and only gives up after many failures in a row.
+set -uo pipefail
+
+INTERVAL=${STACK_WATCH_INTERVAL:-60}
+MAX_ERRORS=${STACK_WATCH_MAX_ERRORS:-30}
+MARKERS='<!-- build-stack:agent -->|<!-- pq:agent -->'
+
+die() { printf 'stack-watch: %s\n' "$*" >&2; exit 1; }
+
+cmd=${1:-} state=${2:-}
+[ -n "$cmd" ] && [ -n "$state" ] || die "usage: stack-watch {watch|check|ack} <state.json>"
+[ -f "$state" ] || die "no such state file: $state"
+events="$(dirname "$state")/watch-events.json"
+
+# One row's pull request: what is needed to judge it, or a failure. Prints one
+# JSON object: the pull request's facts and every comment it has, normalised.
+pr_facts() {                            # owner/repo pr
+  local or=$1 pr=$2 view issue inline reviews
+  view=$(gh pr view "$pr" -R "$or" --json state,author,headRefOid,baseRefName,baseRefOid,mergeable,statusCheckRollup 2>/dev/null) || return 1
+  issue=$(gh api --paginate "repos/$or/issues/$pr/comments" 2>/dev/null | jq -s 'add // []') || return 1
+  inline=$(gh api --paginate "repos/$or/pulls/$pr/comments" 2>/dev/null | jq -s 'add // []') || return 1
+  reviews=$(gh api --paginate "repos/$or/pulls/$pr/reviews" 2>/dev/null | jq -s 'add // []') || return 1
+  jq -n --argjson v "$view" --argjson i "$issue" --argjson c "$inline" --argjson r "$reviews" '
+    def who: { login: (.user.login // ""), bot: ((.user.type // "") == "Bot" or ((.user.login // "") | test("\\[bot\\]$"))) };
+    $v + { comments: (
+      [ $i[] | who + { id, kind: "comment", created: .created_at, url: .html_url, body } ] +
+      [ $c[] | who + { id, kind: "inline", created: .created_at, url: .html_url, body, path, line: (.line // .original_line), in_reply_to: .in_reply_to_id } ] +
+      # A review with no body is the wrapper of inline comments listed above.
+      [ $r[] | select((.body // "") != "" or .state == "CHANGES_REQUESTED")
+             | who + { id, kind: "review", created: .submitted_at, url: .html_url, body, state } ]
+    ) }'
+}
+
+# One pass over every row. Writes the events file and prints it when there is
+# something to act on; returns 0 then, 10 with nothing, 3 when every pull request
+# has settled, 1 when the forge could not be read.
+pass() {
+  local rows n pr url or facts row out="[]" acks="{}" open=0 one ev
+  rows=$(jq -c '.rows[] | select(.pr != null and .pr != "")' "$state") || die "could not read $state"
+  while IFS= read -r row; do
+    [ -n "$row" ] || continue
+    n=$(jq -r .n <<<"$row"); pr=$(jq -r .pr <<<"$row"); url=$(jq -r '.url // ""' <<<"$row")
+    or=$(sed -nE 's#^https://github\.com/([^/]+/[^/]+)/pull/[0-9]+.*#\1#p' <<<"$url")
+    [ -n "$or" ] || die "row $n has no pull request url to read the repository from"
+    facts=$(pr_facts "$or" "$pr") || return 1
+    case "$(jq -r .state <<<"$facts")" in MERGED|CLOSED) continue ;; esac
+    open=$((open + 1))
+    one=$(jq -n --argjson row "$row" --argjson f "$facts" --arg markers "$MARKERS" '
+      ($row.comments_seen_at // $row.ready_at // "1970-01-01T00:00:00Z") as $since
+      | ($row.review_windows // []) as $windows
+      | ($f.author.login // "") as $author
+      | def in_window($t): any($windows[]; (.[0] // .start) <= $t and $t <= ((.[1] // .end) // "9999"));
+        [ $f.comments[]
+          | select(.created > $since and (.bot | not))
+          | select(.login != $author or (((.body // "") | test($markers) | not) and (in_window(.created) | not))) ]
+        | sort_by(.created) as $toms
+      | ($f.statusCheckRollup // []) as $checks
+      | [ $checks[] | select((.status // "COMPLETED") != "COMPLETED" or (.state // "") == "PENDING" or (.state // "") == "EXPECTED") ] as $running
+      | [ $checks[] | select(((.conclusion // "") | test("^(FAILURE|TIMED_OUT|CANCELLED|ACTION_REQUIRED|STARTUP_FAILURE)$"))
+                             or ((.state // "") | test("^(FAILURE|ERROR)$")))
+                    | { name: (.name // .context), url: (.detailsUrl // .targetUrl) } ] as $failed
+      | (if ($checks | length) > 0 and ($running | length) == 0 and ($failed | length) > 0
+         then ($f.headRefOid + ":" + ([ $failed[].name ] | sort | join(","))) else null end) as $ci
+      | (if $f.mergeable == "CONFLICTING" then ($f.headRefOid + ":" + ($f.baseRefOid // "")) else null end) as $conflict
+      | { pr: $row.pr, row: $row.n, url: $row.url, branch: $row.branch, base: $f.baseRefName,
+          comments: $toms,
+          ci: (if $ci != null and $ci != ($row.ci_seen // "") then { failed: $failed, fingerprint: $ci } else null end),
+          conflict: (if $conflict != null and $conflict != ($row.conflict_seen // "") then { base: $f.baseRefName, fingerprint: $conflict } else null end),
+          ack: ({ comments_seen_at: ([ $since, ($toms[].created) ] | max) }
+                + (if $ci != null then { ci_seen: $ci } else {} end)
+                + (if $conflict != null then { conflict_seen: $conflict } else {} end)) }')
+    ev=$(jq '(.comments | length) > 0 or .ci != null or .conflict != null' <<<"$one")
+    [ "$ev" = true ] || continue
+    out=$(jq --argjson e "$one" '. + [$e | del(.ack)]' <<<"$out")
+    acks=$(jq --argjson e "$one" '. + { ($e.row | tostring): $e.ack }' <<<"$acks")
+  done <<<"$rows"
+  if [ "$(jq length <<<"$out")" -gt 0 ]; then
+    jq -n --argjson e "$out" --argjson a "$acks" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+      '{ found_at: $at, events: $e, ack: $a }' > "$events.tmp" && mv "$events.tmp" "$events"
+    jq '{ found_at, events }' "$events"
+    return 0
+  fi
+  [ "$open" -eq 0 ] && { echo '{"settled": true}'; return 3; }
+  return 10
+}
+
+case "$cmd" in
+  check)
+    pass; rc=$?
+    [ "$rc" = 1 ] && die "could not read the pull requests from GitHub"
+    exit "$rc" ;;
+  watch)
+    errors=0
+    while :; do
+      pass; rc=$?
+      case "$rc" in
+        0|3) exit "$rc" ;;
+        1) errors=$((errors + 1))
+           [ "$errors" -ge "$MAX_ERRORS" ] && die "GitHub has not answered $errors times in a row" ;;
+        *) errors=0 ;;
+      esac
+      sleep "$INTERVAL"
+    done ;;
+  ack)
+    [ -f "$events" ] || die "nothing to acknowledge - no $events"
+    tmp="$state.tmp.$$"
+    if ! jq --slurpfile ev "$events" '
+           .rows |= map(. as $r | ($ev[0].ack[($r.n | tostring)] // {}) as $a | $r + $a)' "$state" > "$tmp" \
+       || ! mv "$tmp" "$state"; then
+      rm -f "$tmp"; die "could not write $state"
+    fi
+    rm -f "$events"
+    jq -r '.rows[] | "row \(.n) #\(.pr): comments seen to \(.comments_seen_at // .ready_at // "-")"' "$state" ;;
+  *) die "usage: stack-watch {watch|check|ack} <state.json>" ;;
+esac

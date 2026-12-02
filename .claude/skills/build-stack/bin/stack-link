@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# stack-link <parent pr> <child pr> - add the child pull request to its parent's
+# stack on GitHub, with the official `gh stack` extension. Run it in the repo.
+#
+# Only ever by PR number: `gh stack link` pushes a branch-name argument first,
+# which would publish unpushed work. And in one of two forms, because the pair
+# form `gh stack link <parent> <child>` only works while the parent is the bottom:
+# once a stack holds more than the pair, GitHub refuses it ("this would remove #1
+# from the stack"). A parent already in a stack is linked to through the stack's
+# own number, `gh stack link <stack> <child>`, which appends to the top.
+#
+# Prints one line saying what happened. Exits 0 when the child is in the stack
+# (linked now or already), 9 when stacks are off for the repo, 2 when gh stack is
+# not installed, 1 for anything else - in every case but 0 the pull request still
+# works as a plain chained one; only the stack map and GitHub's restack are lost.
+set -uo pipefail
+
+API_VERSION=2026-03-10
+parent=${1:-} child=${2:-}
+case "$parent$child" in *[!0-9]*|"") echo "usage: stack-link <parent pr> <child pr> (numbers only)" >&2; exit 1 ;; esac
+[ -n "$parent" ] && [ -n "$child" ] || { echo "usage: stack-link <parent pr> <child pr> (numbers only)" >&2; exit 1; }
+
+# GitHub's number for the stack holding pull request N, or nothing when it is in
+# none; a failure when the API cannot say, never read as "in no stack".
+stack_of() {
+  gh api -H "X-GitHub-Api-Version: $API_VERSION" "repos/{owner}/{repo}/stacks?pull_request=$1" \
+    --jq '.[0].number // empty' 2>/dev/null
+}
+
+gh stack --help >/dev/null 2>&1 || { echo "gh stack is not installed (gh extension install github/gh-stack) - #$child stays a plain chained pull request"; exit 2; }
+
+s=$(stack_of "$child") || { echo "the stacks API did not answer for #$child"; exit 1; }
+[ -n "$s" ] && { echo "#$child is already in stack $s"; exit 0; }
+p=$(stack_of "$parent") || { echo "the stacks API did not answer for #$parent"; exit 1; }
+
+out=$(gh stack link "${p:-$parent}" "$child" 2>&1); rc=$?
+if [ "$rc" = 9 ]; then echo "stacked pull requests are not enabled for this repository - #$child stays a plain chained pull request"; exit 9; fi
+if [ "$rc" = 0 ] && s=$(stack_of "$child") && [ -n "$s" ]; then echo "#$child joined #$parent's stack (stack $s)"; exit 0; fi
+[ "$rc" = 0 ] && out="gh stack link said it worked, but the stacks API does not list #$child"
+echo "could not add #$child to #$parent's stack: $(tail -1 <<<"$out" | tr -d '\r')"
+exit 1

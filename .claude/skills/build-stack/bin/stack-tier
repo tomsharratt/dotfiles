@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# stack-tier <pr> <plan tier> <budget> <security> - label a ready pull request with
+# how much of a human it needs, and put one line saying why at the top of its
+# description. Run it in the repo.
+#
+#   plan tier   deep | skim | visual, from the plan's Review: line, or none
+#   budget      the plan's Budget: app lines, or none
+#   security    yes when the plan asked for a security review, else no
+#
+#   review: deep     read the code - a migration, money, access, security
+#   review: skim     read the guide and skim the diff
+#   review: visual   the screenshots are the review
+#
+# The plan's tier is the starting point, because the tier is clearest while the
+# plan is being approved; a plan that names none starts at deep. What the diff
+# turned out to be can only raise it, never lower it:
+#
+#   a migration      a file under db/migrate/ or migrations/ outside the tests   -> deep
+#   security yes     the plan asked for a security review                        -> deep
+#   open threads     review threads left unresolved and not outdated - the
+#                    findings the implementer declined                           -> skim at least
+#   oversize         more than CAP app lines                                     -> skim at least
+#
+# App lines are the lines added outside tests, generated files and lockfiles.
+# Over the cap also earns an `oversize` label. Safe to run again: the labels are
+# replaced and the line is found by its trailing marker, never repeated.
+# Prints the line it wrote.
+set -uo pipefail
+
+CAP=400
+MARK='<!-- build-stack:tier -->'
+OLD_MARK='<!-- pq:tier -->'
+pr=${1:-} plan=${2:-none} budget=${3:-none} security=${4:-no}
+case "$pr" in ''|*[!0-9]*) echo "usage: stack-tier <pr> <deep|skim|visual|none> <budget|none> <yes|no>" >&2; exit 1 ;; esac
+case "$plan" in deep|skim|visual|none) ;; *) plan=none ;; esac
+case "$budget" in ''|*[!0-9]*) budget="" ;; esac
+
+# shellcheck disable=SC2016  # jq, not a shell expansion
+FILES_JQ='
+  def test_path: test("(^|/)(spec|test|tests|__tests__)/") or test("(_spec|_test|\\.test|\\.spec)\\.[^/]+$");
+  def generated: test("(^|/)db/[a-z_]*(schema\\.rb|structure\\.sql)$") or test("\\.lock$")
+                 or test("(^|/)(package-lock\\.json|pnpm-lock\\.yaml|npm-shrinkwrap\\.json)$")
+                 or test("\\.snap$") or test("(^|/)__snapshots__/");
+  def migration: test("(^|/)db/migrate/") or test("(^|/)migrations/");
+  [ .[] | arrays | .[] ] as $f
+  | [ ([ $f[] | select((.filename | test_path | not) and (.filename | generated | not)) | .additions ] | add // 0),
+      ([ $f[] | select((.filename | test_path | not) and (.filename | migration) and .status != "removed") ] | length) ]
+  | @tsv'
+
+raw=$(gh api --paginate "repos/{owner}/{repo}/pulls/$pr/files" 2>/dev/null) || { echo "could not read #$pr's files" >&2; exit 1; }
+IFS=$'\t' read -r app migrations <<<"$(jq -sr "$FILES_JQ" <<<"$raw")"
+# shellcheck disable=SC2016  # GraphQL variables, not shell ones
+raw=$(gh api graphql --paginate -F owner='{owner}' -F name='{repo}' -F pr="$pr" -f query='
+  query($owner: String!, $name: String!, $pr: Int!, $endCursor: String) {
+    repository(owner: $owner, name: $name) { pullRequest(number: $pr) {
+      reviewThreads(first: 100, after: $endCursor) {
+        nodes { isResolved isOutdated }
+        pageInfo { hasNextPage endCursor } } } } }' 2>/dev/null) || { echo "could not read #$pr's review threads" >&2; exit 1; }
+threads=$(jq -sr '[ .[].data.repository.pullRequest.reviewThreads.nodes[]? | select((.isResolved | not) and (.isOutdated | not)) ] | length' <<<"$raw")
+
+rank() { case "$1" in visual) echo 1 ;; skim) echo 2 ;; *) echo 3 ;; esac; }
+word() { case "$1" in 1) echo visual ;; 2) echo skim ;; *) echo deep ;; esac; }
+r=$(rank "$plan"); floor=$r; over=0
+[ "${migrations:-0}" -gt 0 ] && floor=3
+[ "$security" = yes ] && floor=3
+[ "${app:-0}" -gt "$CAP" ] && over=1
+{ [ "${threads:-0}" -gt 0 ] || [ "$over" = 1 ]; } && [ "$floor" -lt 2 ] && floor=2
+tier=$(word "$floor")
+
+if [ "$plan" = none ]; then why="no tier in the plan"
+elif [ "$floor" -gt "$r" ]; then why="planned $plan"
+else why="as planned"; fi
+s=s; [ "$migrations" = 1 ] && s=""
+[ "$migrations" -gt 0 ] && why="$why, $migrations migration$s"
+[ "$security" = yes ] && why="$why, security review"
+s=s; [ "$threads" = 1 ] && s=""
+[ "$threads" -gt 0 ] && why="$why, $threads open review thread$s"
+if [ "$over" = 1 ]; then why="$why, $app app lines - over the $CAP cap"
+elif [ -n "$budget" ]; then why="$why, $app of $budget budgeted app lines"
+else why="$why, $app app lines"; fi
+line="**Review: $tier** - $why"
+
+labels() {
+  gh label create "review: deep"   --color B60205 --description "Read the code: migration, money, access, security" --force >/dev/null 2>&1 &&
+  gh label create "review: skim"   --color FBCA04 --description "Read the review guide and skim the diff" --force >/dev/null 2>&1 &&
+  gh label create "review: visual" --color 0E8A16 --description "The screenshots are the review" --force >/dev/null 2>&1 &&
+  gh label create "oversize"       --color 5319E7 --description "Over $CAP lines of app code" --force >/dev/null 2>&1
+}
+add="review: $tier" rm=""
+for t in deep skim visual; do [ "$t" = "$tier" ] || rm="${rm:+$rm,}review: $t"; done
+if [ "$over" = 1 ]; then add="$add,oversize"; else rm="$rm,oversize"; fi
+gh pr edit "$pr" --add-label "$add" --remove-label "$rm" >/dev/null 2>&1 \
+  || { labels && gh pr edit "$pr" --add-label "$add" --remove-label "$rm" >/dev/null 2>&1; } \
+  || { echo "could not label #$pr" >&2; exit 1; }
+
+body=$(gh pr view "$pr" --json body -q .body 2>/dev/null) || { echo "could not read #$pr's description" >&2; exit 1; }
+new=$(printf '%s\n' "$body" | awk -v m="$MARK" -v o="$OLD_MARK" 'index($0, m) || index($0, o) { next } { print }' \
+        | awk 'NF { seen = 1 } seen')
+new=$(printf '%s %s\n\n%s' "$line" "$MARK" "$new")
+if [ "$new" != "$body" ]; then
+  tmp=$(mktemp "${TMPDIR:-/tmp}/stack-tier.XXXXXX") || exit 1
+  printf '%s\n' "$new" > "$tmp"
+  gh pr edit "$pr" --body-file "$tmp" >/dev/null 2>&1; rc=$?
+  rm -f "$tmp"
+  [ "$rc" = 0 ] || { echo "could not edit #$pr's description" >&2; exit 1; }
+fi
+echo "$line"

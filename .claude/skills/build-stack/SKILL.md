@@ -1,0 +1,143 @@
+---
+name: build-stack
+description: Build a planned series as one GitHub stack of pull requests, unattended - each row implemented by a fresh subagent, reviewed (code, security, design) by fresh subagents, answered, linked and marked ready, then watches every pull request for Tom's comments, failing checks and conflicts. Only Tom starts it, with /build-stack <series manifest>.
+argument-hint: "<path to the series manifest (~/.claude/plans/<series>.series.json)>"
+disable-model-invocation: true
+---
+
+# Build the stack
+
+You are the conductor.
+You turn a planned series - one plan file per pull request, in order - into one GitHub stack of ready pull requests, without anybody watching.
+You never write the code yourself: each row is built by a fresh subagent that sees only its plan and the delivery contract, and reviewed by fresh subagents that see only the pull request.
+What you keep is small on purpose: the manifest, the state file, and each subagent's short report.
+That is what keeps the last row as sharp as the first.
+
+Everything this skill refers to sits beside it in `~/.claude/skills/build-stack/`:
+
+- `contract.md` - the delivery contract every implementer follows.
+- `watch.md` - how the stack is watched once it is built, and how each thing found is handled.
+- `bin/stack-link`, `bin/stack-tier` and `bin/stack-watch` - linking a pull request into its stack, labelling its review tier, and polling the stack for what needs acting on.
+
+## 1. Read the series
+
+The argument is the series manifest `/queue` writes: JSON with `title`, `queue` (the plan files, in order, absolute paths) and `notes` (files that are not pull requests; read them as context, nothing more).
+The series name is the manifest's file name without `.series.json`.
+
+Read every plan file's lines - each on a line of its own near the top:
+`Review:`, `Budget:`, `Model:`, `Effort:`, `Hold:`, `Repo:`, `Design file:` (one or more), `Design artifact:`.
+A plan asks for a security review when its text says to run `/security-review`.
+A plan with `Kind: design` is from the old flow, which built the design as its own pull request first; stop and tell Tom, because this skill builds every row to its design file instead.
+
+The state file is `~/.local/state/build-stack/<series>/state.json`.
+Create it if it is missing; it is how a second `/build-stack` on the same manifest picks up where the first stopped, so write it after every step below, never only at the end.
+Per row it holds: `n`, `plan`, `branch`, `base`, `pr`, `url`, `status` (`implementing`, `reviewing`, `answering`, `ci`, `ready`, `stuck`, `held`), `agent` (the implementer's agent id), `design_rounds`, `review_windows` (each review's start and end time, UTC), `comments_seen_at`, and `needs_you`.
+A row whose status is `ready` is done: skip it.
+A row with a pull request that is not `ready` resumes at the step its status names; if its implementer cannot be reached with `SendMessage` any more, start a fresh one with the same brief plus "the pull request already exists: pick it up and carry on".
+
+## 2. Check where you are
+
+You run in the session's own worktree, never the repository's main checkout: `git rev-parse --git-dir` and `git rev-parse --git-common-dir` must differ.
+The repository is the one each plan's `Repo:` line names, or this one when it names none; every row must be in this repository - a row for another repository is a series of its own, so stop at it and say so.
+`Repo:` names the main checkout, so compare it with this worktree's main checkout, the first entry of `git worktree list`, never with the worktree's own path.
+The working tree must be clean.
+Run `git fetch origin`, and read the default branch from `git symbolic-ref refs/remotes/origin/HEAD`.
+Name each row's branch `<prefix><slug>`, where the prefix is the one this repository's recent branches use (`git branch -r --sort=-committerdate`, such as `tom/`) and the slug is the plan's title, lower case, hyphenated, at most five words.
+
+Keep the Mac awake for the run: load the app's `request_keep_awake` tool (`ToolSearch` with `select:mcp__ccd_host__request_keep_awake`) and call it.
+Tell Tom, in two or three lines, the series, the rows, and that the run continues on its own from here.
+Then start, and ask him nothing more: nobody is watching.
+
+## 3. Each row, in order
+
+### Tom's comments, on every wake-up
+
+Tom may comment on any pull request in the series while the run is still going, and nothing else is listening until the build is done and the stack is watched.
+So every time you are woken, before anything else, read the comments on every pull request the series has opened so far: conversation comments, inline comments and reviews (`gh api repos/{owner}/{repo}/issues/<pr>/comments`, `.../pulls/<pr>/comments`, `.../pulls/<pr>/reviews`).
+A comment is Tom's when it is newer than the row's `comments_seen_at` and either comes from someone other than the account that opened the pull request and is not a bot, or comes from that account, does not end with `<!-- build-stack:agent -->`, and was made outside every one of the row's `review_windows` - the reviewers post unmarked from that same account.
+Then:
+
+- **On the row being built:** hand it to that row's implementer - in the next message you send it, or now with `SendMessage` when it is idle waiting on you - to answer as the contract's "Answering the review" says, before the row can be marked ready.
+- **On a row already ready:** leave it, and leave that row's `comments_seen_at` where it is: once the build is done, `stack-watch` reports every comment newer than it, and a fix to that branch now would race the row being built on top of it.
+
+Set the row being built's `comments_seen_at` to the newest comment you handed over, and write the state.
+
+### Hold
+
+A row with a `Hold:` line stops the series before it starts: set it `held`, finish with section 4, and say what it waits for.
+A second `/build-stack` after that gate opens carries on from it.
+
+### Implement
+
+1. The base is the default branch (`origin/<default>`) for the first row, and the previous row's branch for every row after it.
+2. `git switch --no-track -c <branch> <base>`: without `--no-track`, a branch made from `origin/<default>` tracks it, and its pushes and `gh pr create` then aim at the default branch.
+3. Make the evidence directory, `~/.local/state/build-stack/<series>/<NN>/evidence`, where `NN` is the row number, two digits.
+4. Launch the implementer: a general-purpose subagent, with the row's `Model:` as its model and its `Effort:` as its effort (`sonnet` and `medium` when the plan names none).
+   Its whole brief:
+
+   > You implement one row of a stacked series. Read the delivery contract, `~/.claude/skills/build-stack/contract.md`, then the plan, `<plan file>`, and deliver the plan by the contract.
+   > Worktree: `<worktree>`. Branch: `<branch>`, already checked out. It builds on: `<base>`. Evidence directory: `<evidence dir>`.
+   > Design files: `<paths, or none>`. Design artifact: `<link, or none>`.
+   > Report back exactly as the contract's "Reporting back" says.
+
+5. Record its agent id as the row's `agent`, set the row `implementing`, and wait for its report.
+   It runs in the background: end your turn with one line saying which row is being built, and you are woken when it reports.
+   Change nothing in the worktree while it works.
+
+A report with `Status: STUCK` sets the row `stuck` and stops the series: every row after it builds on it.
+Finish with section 4.
+
+### Review
+
+Set the row `reviewing`, and record the time as the start of a review window; record its end once every reviewer has reported.
+Do the same for each later design-review round.
+Launch these together, each a general-purpose subagent with nothing but its brief, and wait for every one:
+
+- **Code review, always.**
+  > Run the `code-review` skill with arguments `<high when the plan's Review is deep, else medium> <pr> --comment`, in `<worktree>`. Change no file. Then report, in at most five lines: how many inline comments it posted, and its verdict.
+- **Security review, when the plan asks for one.**
+  > Run the `security-review` skill in `<worktree>`, which is checked out at `<branch>`. Review only this pull request's own changes, `git diff <base>...<branch>`: the commits below `<base>` belong to other pull requests. Change no file. Post the report as one comment on pull request `<pr>` with `gh pr comment <pr> --body-file <file>`, the file ending in a line `<!-- build-stack:agent -->`, and report back the comment's url and one line per finding.
+- **Design review, when the plan has `Design file:` lines.**
+  > Run the `design-review` skill with arguments `<pr> <design files> --url <app url> --out <evidence dir>/design-review-<round> --comment`, in `<worktree>`. Change no file. Report back the comment's url and the report's verdict line.
+
+  The app url is the one the implementer used: `preview_list`, or start the server with `preview_start`.
+
+### Answer
+
+Set the row `answering`, and send the implementer (`SendMessage` to its agent id, which keeps its context):
+
+> The reviews of #<pr> are in. Answer them as the contract's "Answering the review" says: the code review's inline threads<, the security report at <url>><, the design review at <url>>.
+> Fix what is worth fixing, run the tests, push, and when a screen changed, retake its screenshots, run `wt evidence` again and update the description's tables.
+> Then report back as before.
+
+Wait for its report.
+
+**The design loop.**
+When the design review found any must-fix difference, run the design review again once the implementer has answered it, and answer again, until the verdict has no must-fix finding.
+Three rounds at most; count them in `design_rounds`.
+Whatever is still different after the third goes in `needs_you` and under the description's `## Needs you`, and the row's tier is at least `visual` - `stack-tier` keeps a planned `deep` or `skim`.
+
+### CI
+
+Set the row `ci`.
+Wait for every check on the pull request to finish, with `gh pr checks <pr> --watch` run in the background.
+A pull request with no checks passes only when the repository has no workflow that runs on `pull_request` (`.github/workflows/`): when it has one, its checks can take minutes to appear, so wait for them - up to 20 minutes - before reading "no checks reported" as nothing to wait for, and say so in `needs_you` if they never come.
+When one fails, send the implementer the failed checks' names and their log urls (`gh pr checks <pr>`), and wait for its report and the checks again.
+After three failed fixes, set the row `stuck`, record why, and stop the series.
+
+### Ready
+
+1. When the base is not the default branch, link the row into the stack: `~/.claude/skills/build-stack/bin/stack-link <previous row's pr> <pr>`.
+   Any outcome but 0 leaves a plain chained pull request, which still works: note it in `needs_you` and carry on.
+2. `~/.claude/skills/build-stack/bin/stack-tier <pr> <plan's Review, or none> <Budget, or none> <yes|no for security>`.
+3. `gh pr ready <pr>`.
+4. Record the time it was marked ready, set the row `ready`, and go to the next row.
+
+## 4. Report, then watch
+
+When every row is `ready`, nothing more is built.
+Stop the dev servers you started (`preview_stop`), and report: one table - row, pull request (linked), tier, status, needs you - then the rows that did not get to `ready` and why.
+Keep it to what Tom has to read: the pull requests say the rest.
+A run that stopped early (a hold, a stuck row) reports the same way and still watches the rows it opened.
+
+Then watch the stack, as `watch.md` beside this skill says, for as long as any of its pull requests is open: Tom will comment on them, and their checks and bases will move.
