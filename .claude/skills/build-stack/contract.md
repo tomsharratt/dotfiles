@@ -28,7 +28,9 @@ Never merge another branch into this one: a stacked pull request needs a linear 
 Run the repository's tests and lint, per its conventions.
 
 When the repository has an app (your brief gives its url, or `.claude/launch.json` names a server):
-start it with the browser pane's `preview_start` when it is not already running, and read its url from `preview_list`.
+set up this worktree's own environment first, the way the repository says - its CLAUDE.md, its docs or its preview skill name a setup script; for supercast it is `bin/preview-setup`, which writes `.env.preview`, and run it yourself, since its `/preview` skill is Tom's to start.
+Never start the app in a worktree that has not been set up: it would serve the main checkout's database and data, which are Tom's.
+Then start it - with the browser pane's `preview_start` when `.claude/launch.json` serves it on the port the setup chose, else with the repository's own server script in the background - and use the url the setup printed (supercast's is `https://app.<worktree>.test`, through puma-dev), not a bare port.
 Before changing any screen the plan names, capture it as it is today.
 Walk every user-facing path the change touches, in the browser, the way a user would.
 Be picky: anything that looks off gets fixed, even when the plan did not name it.
