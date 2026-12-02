@@ -13,7 +13,8 @@ Personal dotfiles for macOS. Manages:
 - `~/.local/bin/pq` - plan queue: holds Claude Code plans and runs them as unattended implementer sessions, one worktree each, via `wt`.
 - `~/.claude/settings.json` - Claude Code settings. Agent status now comes from Herdr's built-in Claude integration (`herdr integration install claude`), which installs a `SessionStart` hook. Git-tracked for reference but applied manually - `install.sh` does not touch it, or anything else in `~/.claude` but the skills below.
 - `~/.claude/skills/design-review` - the `/design-review` skill: an independent review of a built UI against its design, run by `pq` on every pull request built from a design that draws a screen, and usable on its own. Linked by `install.sh`, as every skill under `.claude/skills` is.
-- `~/.claude/skills/{pq-planning,feature-plan,bug-plan,tweak-plan,queue}` - the planning skills: `/feature-plan`, `/bug-plan` and `/tweak-plan` plan in the desktop app's Code tab as a Claude Doc, and `/queue` (only Tom can start it) writes the plan files and manifest and runs `pq submit`; `pq-planning` is shared and hidden from the slash menu. Linked by `install.sh`.
+- `~/.claude/skills/{pq-planning,feature-plan,bug-plan,tweak-plan}` - the planning skills: `/feature-plan`, `/bug-plan` and `/tweak-plan` plan in the desktop app's Code tab as a Claude Doc; `pq-planning` is shared and hidden from the slash menu. Linked by `install.sh`.
+- `~/.claude/skills/{build-stack,watch-stack}` - building a plan as one GitHub stack from the desktop app: `/build-stack <plan doc>` (only Tom can start it) writes the plan files and manifest from the doc, builds each row in a fresh subagent with independent code, security and design reviews, links and readies the stack, then watches it for Tom's comments, failed CI and conflicts; `/watch-stack <series>` starts that watch again after a restart. Results of the spike that proved it are in `build-stack-spike.md`. Linked by `install.sh`.
 - `AGENTS.md` - global agent instructions, read by Claude Code via the `~/.claude/CLAUDE.md` symlink (mirrors `~/AGENTS.md`). Git-tracked for reference but applied manually - the sync scripts don't touch it.
 - Hack Nerd Font.
 
@@ -217,9 +218,9 @@ The fourteen-digit prefix on a task directory is a UTC timestamp and nothing els
 
 Tom starts the skill that fits the work in the Code tab, on the repo: `/feature-plan` for a significant feature, `/bug-plan` for a bug fix, `/tweak-plan` for a small change.
 Each investigates, interviews him, and writes the plan as a Claude Doc (with design artifacts as needed) he corrects by commenting.
-None of them ever queues: `/queue` does, and only he can start it.
-It writes the series' plan files and a manifest from the doc, and runs `pq submit <manifest>`; running it again later queues only what is new.
-`pq submit` is for that skill, not for typing: it asks nothing, needs no terminal, and prints what it queued, or every error it found, for the session to read.
+None of them ever builds: `/build-stack <the doc's link>` does, in a new Code session with a worktree, and only he can start it.
+It writes the series' plan files and a manifest from the doc, then builds them as one GitHub stack in that session, without `pq`.
+`pq submit <manifest>` still queues the same manifest into `pq` instead: it asks nothing, needs no terminal, and prints what it queued, or every error it found.
 
 ```json
 {

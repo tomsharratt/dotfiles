@@ -1,6 +1,6 @@
 ---
 name: bug-plan
-description: Plan a bug fix as a Claude Doc - reproduce it first, find the root cause, then choose the fix - ready for /queue. Use when Tom starts it with /bug-plan.
+description: Plan a bug fix as a Claude Doc - reproduce it first, find the root cause, then choose the fix - ready for /build-stack. Use when Tom starts it with /bug-plan.
 argument-hint: "<the bug>"
 ---
 
@@ -17,4 +17,4 @@ The Engineering tab holds the pull-request line, often a single pull request, an
 
 Containment or other manual steps go in a runbook note, and the plans they gate carry `Hold:`.
 
-Never queue: when the plan is agreed, tell Tom to run `/queue`.
+Never build: when the plan is agreed, tell Tom to run `/build-stack <this doc's link>` in a new Code session with a worktree.

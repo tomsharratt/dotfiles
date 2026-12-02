@@ -1,6 +1,6 @@
 ---
 name: design-review
-description: Independently review whether a built UI matches its design - every frame and state of a design board, or the previews of a merged design pull request, held up against the running app at the same widths - and report every difference with measured values. Use when the user asks for a design review, a visual review, a design fidelity check, to compare a pull request or branch against its design or mockup, or invokes /design-review. Read-only; posts on the pull request only when asked with --comment.
+description: Independently review whether a built UI matches its design - every frame and state of a design board held up against the running app at the same widths - and report every difference with measured values. Use when the user asks for a design review, a visual review, a design fidelity check, to compare a pull request or branch against its design or mockup, or invokes /design-review. Read-only; posts on the pull request only when asked with --comment.
 user-invocable: true
 argument-hint: "[<pr#>|<branch>] [<design file or dir>...] [--url <app url>] [--out <dir>] [--comment]"
 ---
@@ -20,10 +20,7 @@ Without a brief, work these out:
 
 - **The change.** A pull request number or branch from the arguments, else the current branch and its pull request (`gh pr view --json number,title,body,headRefName,baseRefName,files`).
 - **The reference.** Design files or directories from the arguments, else the paths on the plan's `Design file:` lines, else design files the pull request body links to.
-  A reference is one of two kinds:
-  - **A design board** - an HTML page (often `*.dc.html`) drawn as a board of frames, each frame a screen or a state, usually a `<figure>` with a `figcaption` or a heading naming it.
-  - **Component previews** - the previews a merged design pull request added (Lookbook at `<app>/lookbook`, Storybook, or the repository's equivalent).
-    When the change was built on a merged design pull request, its previews are the reference and any older board is only the draft they came from: where the two differ, the previews win.
+  The reference is a design board: an HTML page (often `*.dc.html`) drawn as a board of frames, each frame a screen or a state, usually a `<figure>` with a `figcaption` or a heading naming it.
 - **The app.** `--url`, else the worktree's own url (`wt run printenv WT_URL`, or the repository's docs), else ask.
   Log in the way the repository's docs or seeds say to for development.
   Never use `wt open`: it opens the user's own browser, not yours.
@@ -50,7 +47,7 @@ Run `chrome-devtools-axi stop` when you are done.
 ## How to review
 
 1. **Inventory the reference.**
-   Open each design file or preview index and list every frame and every state it shows - empty, loading, error, hover, focus, disabled, each variant, each width, light and dark if both are drawn - with the native width of each.
+   Open each design file and list every frame and every state it shows - empty, loading, error, hover, focus, disabled, each variant, each width, light and dark if both are drawn - with the native width of each.
    Read the notes on the board too: they often say which theme, data or width a frame assumes.
    This list is what coverage is judged against, so be exhaustive.
 2. **Screenshot the reference yourself.**
@@ -82,7 +79,7 @@ Your final reply is the whole report, in this shape, and nothing else:
 ```markdown
 # Design review: <pull request or branch>
 
-Reference: <the board, or the design pull request's previews>, <N> frames.
+Reference: <the board>, <N> frames.
 
 ## Coverage
 

@@ -1,7 +1,7 @@
 ---
 name: build-stack
-description: Build a planned series as one GitHub stack of pull requests, unattended - each row implemented by a fresh subagent, reviewed (code, security, design) by fresh subagents, answered, linked and marked ready, then watches every pull request for Tom's comments, failing checks and conflicts. Only Tom starts it, with /build-stack <series manifest>.
-argument-hint: "<path to the series manifest (~/.claude/plans/<series>.series.json)>"
+description: Build a planned series as one GitHub stack of pull requests, unattended - write a plan file per row of the plan doc's Engineering table, implement each row in a fresh subagent, review it (code, security, design) with fresh subagents, answer, link and mark ready, then watch every pull request for Tom's comments, failing checks and conflicts. Only Tom starts it, with /build-stack <plan doc link>.
+argument-hint: "<the plan's Claude Doc link, or a series manifest to resume>"
 disable-model-invocation: true
 ---
 
@@ -19,15 +19,35 @@ Everything this skill refers to sits beside it in `~/.claude/skills/build-stack/
 - `watch.md` - how the stack is watched once it is built, and how each thing found is handled.
 - `bin/stack-link`, `bin/stack-tier` and `bin/stack-watch` - linking a pull request into its stack, labelling its review tier, and polling the stack for what needs acting on.
 
-## 1. Read the series
+## 1. From the plan to plan files
 
-The argument is the series manifest `/queue` writes: JSON with `title`, `queue` (the plan files, in order, absolute paths) and `notes` (files that are not pull requests; read them as context, nothing more).
+The argument is the plan's Claude Doc - the one `/feature-plan`, `/bug-plan` or `/tweak-plan` wrote - or a series manifest (`~/.claude/plans/<series>.series.json`) a run already wrote, to resume it.
+A manifest goes straight to section 2's reading of the plan files.
+
+From a doc:
+
+1. Load the `pq-planning` skill and read only its section 3, the doc's Engineering part, and its section 6, the plan lines; load the docs skill before any docs call.
+   Read the doc's Engineering part: the pull-request line, the manifest path below it, and the shared context and evidence.
+   The doc is the source, not anything you remember.
+2. Write one plan file per row.
+   A row whose `Plan file` cell is filled keeps that path.
+   A new row gets `~/.claude/plans/<series>-<n>-<slug>.md`, where `<series>` ends in the doc's id so two docs never share one; if a file is already there that came from a different doc, stop and tell Tom.
+   A row that a state file (below) already has with a pull request is built: never rewrite its plan file, and say which rows were, so Tom knows a change to them in the doc did not reach them.
+   Each plan file is standalone, with the shared context and evidence repeated, and the doc's link.
+   Its lines go at the top, each on its own line: `Review:`, `Budget:`, `Model:`, `Effort:`, and `Hold:`, `Repo:`, `Design file:`, `Design artifact:` where they apply.
+   Runbooks and other notes that are not pull requests are files of their own.
+3. Write the manifest to `~/.claude/plans/<series>.series.json`, or the path the doc's Engineering part already records: `title`, `queue` (the plan files, in order, absolute paths), and `notes` (the files that are not pull requests).
+   The same doc always gets the same manifest, so a later `/build-stack` after more planning builds only the new rows, on top of the last one.
+4. Record the manifest path below the table, and every row's plan file in its `Plan file` cell, with the docs `update` tool.
+
+## 2. Read the series
+
+The manifest holds `title`, `queue` (the plan files, in order, absolute paths) and `notes` (files that are not pull requests; read them as context, nothing more).
 The series name is the manifest's file name without `.series.json`.
 
 Read every plan file's lines - each on a line of its own near the top:
 `Review:`, `Budget:`, `Model:`, `Effort:`, `Hold:`, `Repo:`, `Design file:` (one or more), `Design artifact:`.
 A plan asks for a security review when its text says to run `/security-review`.
-A plan with `Kind: design` is from the old flow, which built the design as its own pull request first; stop and tell Tom, because this skill builds every row to its design file instead.
 
 The state file is `~/.local/state/build-stack/<series>/state.json`.
 Create it if it is missing; it is how a second `/build-stack` on the same manifest picks up where the first stopped, so write it after every step below, never only at the end.
@@ -35,7 +55,7 @@ Per row it holds: `n`, `plan`, `branch`, `base`, `pr`, `url`, `status` (`impleme
 A row whose status is `ready` is done: skip it.
 A row with a pull request that is not `ready` resumes at the step its status names; if its implementer cannot be reached with `SendMessage` any more, start a fresh one with the same brief plus "the pull request already exists: pick it up and carry on".
 
-## 2. Check where you are
+## 3. Check where you are
 
 You run in the session's own worktree, never the repository's main checkout: `git rev-parse --git-dir` and `git rev-parse --git-common-dir` must differ.
 The repository is the one each plan's `Repo:` line names, or this one when it names none; every row must be in this repository - a row for another repository is a series of its own, so stop at it and say so.
@@ -48,7 +68,7 @@ Keep the Mac awake for the run: load the app's `request_keep_awake` tool (`ToolS
 Tell Tom, in two or three lines, the series, the rows, and that the run continues on its own from here.
 Then start, and ask him nothing more: nobody is watching.
 
-## 3. Each row, in order
+## 4. Each row, in order
 
 ### Tom's comments, on every wake-up
 
@@ -64,7 +84,7 @@ Set the row being built's `comments_seen_at` to the newest comment you handed ov
 
 ### Hold
 
-A row with a `Hold:` line stops the series before it starts: set it `held`, finish with section 4, and say what it waits for.
+A row with a `Hold:` line stops the series before it starts: set it `held`, finish with section 5, and say what it waits for.
 A second `/build-stack` after that gate opens carries on from it.
 
 ### Implement
@@ -85,7 +105,7 @@ A second `/build-stack` after that gate opens carries on from it.
    Change nothing in the worktree while it works.
 
 A report with `Status: STUCK` sets the row `stuck` and stops the series: every row after it builds on it.
-Finish with section 4.
+Finish with section 5.
 
 ### Review
 
@@ -131,9 +151,11 @@ After three failed fixes, set the row `stuck`, record why, and stop the series.
    Any outcome but 0 leaves a plain chained pull request, which still works: note it in `needs_you` and carry on.
 2. `~/.claude/skills/build-stack/bin/stack-tier <pr> <plan's Review, or none> <Budget, or none> <yes|no for security>`.
 3. `gh pr ready <pr>`.
-4. Record the time it was marked ready, set the row `ready`, and go to the next row.
+4. Record the time it was marked ready and set the row `ready`.
+   When the run started from a doc, put the pull request's link in its row's `PR` cell with the docs `update` tool.
+   Then go to the next row.
 
-## 4. Report, then watch
+## 5. Report, then watch
 
 When every row is `ready`, nothing more is built.
 Stop the dev servers you started (`preview_stop`), and report: one table - row, pull request (linked), tier, status, needs you - then the rows that did not get to `ready` and why.

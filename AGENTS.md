@@ -28,22 +28,21 @@ Show Tom the link as soon as it is published, so Tom can react to it while answe
 Pass any later answer that changes a screen to the fork with SendMessage while it is still drawing, and once it has finished, edit the file and republish it yourself.
 Writing that file and publishing it are allowed in plan mode; if the fork reports either was blocked, write and publish its draft yourself.
 Do not present the plan for approval until the design is published and the plan cites both on their own lines, in every plan file of a series that touches those screens: `Design file: /Users/...` and `Design artifact: https://claude.ai/artifact/...`.
-A plan that only describes a design in prose leaves the implementer with nothing to compare against; `pq` hands the file to the implementer and the link to whoever reviews the pull request.
-A series with screens starts with a design pull request: its plan states `Kind: design` and `Review: visual` on their own lines, builds every screen and state the artifact shows as the app's real components with previews, and wires nothing - no routes, controllers, models, migrations or data changes.
-Tom approves the design by merging it, and the later plans build their pages from those components and compare them against its previews.
-The artifact is still drawn during the interview and cited in every plan of the series.
+A plan that only describes a design in prose leaves the implementer with nothing to compare against; `/build-stack` hands the file to the implementer and the link to whoever reviews the pull request.
+There is no separate design pull request.
+Each step that builds or changes a screen does its own design work and answers for it: it builds to the design file, compares its screens against it at the same widths and states, and goes through a design review (`/design-review`), fixing what it finds, before its pull request is ready.
 - When work needs several pull requests, plan them as a series in a single line: one plan file per pull request, each building only on the one before it.
-Never plan a pull request that builds on two others, or two that build on the same one - GitHub stacked pull requests, which `pq` uses for a series, only form a single line, so independent pieces go one after another.
+Never plan a pull request that builds on two others, or two that build on the same one - GitHub stacked pull requests, which `/build-stack` builds a series as, only form a single line, so independent pieces go one after another.
 Each plan file is all its implementer sees, so repeat the shared context, evidence and decisions in every file of the series.
 - Size each pull request to stay under about 300 app lines - lines added outside tests, generated files and lockfiles - and split the work into more plans when one would be bigger.
 Every plan states, on their own lines, how much of a human its pull request needs and how big it is expected to be: `Review: deep`, `Review: skim` or `Review: visual`, and `Budget: <N> app lines`.
 `deep` means read the code: migrations or data changes, money, access, authorization or tenancy, feed tokens, security.
 `skim` means read the review guide and skim the diff: logic with a small blast radius, mechanical changes.
 `visual` means the screenshots are the review: UI, copy and styling with no risky backend change.
-`pq` labels the pull request from these and raises the tier when the diff turns out riskier, so choose the lowest one that is honest.
+`/build-stack` labels the pull request from these and raises the tier when the diff turns out riskier, so choose the lowest one that is honest.
 Every plan also states, on their own lines, the model and effort its planner suggests: `Model: sonnet`, `opus` or `fable`, and `Effort: low`, `medium`, `high`, `xhigh` or `max`.
-Use `sonnet` and `medium` by default, `opus` and `medium` for a `Kind: design` plan, and `opus` and `high` only for a plan that touches a very sensitive area - credentials and sessions, moving money, tenant isolation - and sparingly.
+Use `sonnet` and `medium` by default, and `opus` and `high` only for a plan that touches a very sensitive area - credentials and sessions, moving money, tenant isolation - and sparingly.
 A plan asking for `/security-review` is not by itself a reason for `high`.
-`pq add` starts its questions on these, so Enter takes the suggestion.
-A plan that must wait for something outside pq - a deploy, a bake check - also states `Hold: <reason>` on its own line, and Tom lets it go with `pq release <task>`.
+`/build-stack` runs each step's implementer with them.
+A plan that must wait for something outside the build - a deploy, a bake check - also states `Hold: <reason>` on its own line: `/build-stack` stops before it, and Tom runs it again once the gate opens.
 Never use `Hold:` for ordering: a series already runs in order.

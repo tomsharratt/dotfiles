@@ -1,13 +1,13 @@
 ---
 name: pq-planning
-description: What every planning skill shares - where the repo is, the Claude Doc, revising from comments, the plan lines, and never queueing. Loaded by /feature-plan, /bug-plan, /tweak-plan and /queue; not for direct use.
+description: What every planning skill shares - where the repo is, the Claude Doc, revising from comments, the plan lines, and never building. Loaded by /feature-plan, /bug-plan, /tweak-plan and /build-stack; not for direct use.
 user-invocable: false
 ---
 
 # Planning, shared
 
 This is what every kind of planning shares.
-Sections 1 to 5 are for the planning skills; `/queue` reads only section 6, the plan lines, and the doc's Engineering part from section 3.
+Sections 1 to 5 are for the planning skills; `/build-stack` reads only section 6, the plan lines, and the doc's Engineering part from section 3.
 The skill that loaded you shapes the doc; this says how to work and what each plan carries.
 
 ## 1. Where it is
@@ -30,8 +30,8 @@ Ask the questions that shape the work first, then keep interviewing while the fo
 Create one Claude Doc for the work, shaped by the calling skill.
 It always ends in its Engineering part:
 
-- the pull-request line as a table, with these columns: order, title, what it changes, `Review`, `Budget`, `Model`, `Effort`, `Hold`, `Kind`, `Repo`, `Design file`, `Design artifact`, `Plan file` (empty until `/queue` writes it);
-- below the table, the manifest path once `/queue` has written it;
+- the pull-request line as a table, with these columns: order, title, what it changes, `Review`, `Budget`, `Model`, `Effort`, `Hold`, `Repo`, `Design file`, `Design artifact`, `Plan file` and `PR` (both empty until `/build-stack` fills them);
+- below the table, the manifest path once `/build-stack` has written it;
 - then the shared context and evidence every plan file will repeat.
 
 Open questions go in as comments on the words they are about.
@@ -46,24 +46,25 @@ Never reply through `ArtifactComments`: that reply lands in a relay thread that 
 Use `ArtifactComments` only to watch.
 Keep the Engineering part and the rest of the doc in step.
 
-## 5. Never queue
+## 5. Never build
 
-Write no plan file and no manifest, and run no `pq submit` here.
-Queueing is `/queue`'s, and only Tom starts it.
-When Tom says something like "queue it" or "ship it", tell him to run `/queue`.
+Write no plan file and no manifest, and start no build here.
+Building is `/build-stack`'s, and only Tom starts it: in a new Code session in the repository, with a worktree, as `/build-stack <this doc's link>`.
+When Tom says something like "build it", "queue it" or "ship it", tell him exactly that, with the link.
 Approval never means implementing: never change a tracked file (the fast-forward in section 1 excepted), commit or push.
 Updating an untracked planning note the plan names (a roadmap, say) is fine.
 
 ## 6. The plan lines
 
-Each row of the line carries these, and `/queue` writes them as lines in its plan file:
+Each row of the line carries these, and `/build-stack` writes them as lines in its plan file:
 
 - `Review: deep|skim|visual` and `Budget: <N> app lines`, as Tom's global agent instructions define them.
-- `Model:` and `Effort:`: `sonnet` and `medium` by default; `opus` and `medium` for a `Kind: design` plan; `opus` and `high` only for a plan that touches a very sensitive area (credentials and sessions, moving money, tenant isolation), and sparingly.
+- `Model:` and `Effort:`: `sonnet` and `medium` by default; `opus` and `high` only for a plan that touches a very sensitive area (credentials and sessions, moving money, tenant isolation), and sparingly.
   A plan asking for `/security-review` is not by itself a reason for `high`.
-- `Hold: <reason>` only for a gate outside pq, such as a deploy or a bake check.
+- `Hold: <reason>` only for a gate outside the build, such as a deploy or a bake check: `/build-stack` stops before that row, and Tom runs it again once the gate opens.
   Never for ordering: a series already runs in order.
 - `Repo: <absolute path of its main checkout>` only for a plan in another repository.
-- `Kind: design` for a design pull request, with `Review: visual`; `Design file:` and `Design artifact:` on every plan that touches those screens.
+- `Design file:` and `Design artifact:` on every plan that builds or changes those screens.
+  There is no separate design pull request: a row that does design work builds its screens to the design itself and is responsible for their fidelity, and `/build-stack` holds it to that with a design review before the row is ready.
 
 Size each pull request under about 300 app lines, in a single line of pull requests: each builds only on the one before it.
