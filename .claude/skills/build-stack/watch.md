@@ -75,15 +75,19 @@ Once every pull request has merged or closed, nothing more will happen to the st
 2. **Tear down the environment** of every worktree the run set up - this session's, and the state's `worktree` when that is another one and still exists - the way the repository says - for supercast, `bin/preview-teardown --force` in the worktree, which drops its preview and test databases, flushes its Redis slot and removes its puma-dev entry and `.env.preview`.
    Read its output: a database it could not drop is a step that failed, so stop there and say so.
 3. **Delete the stack's local branches**, each only when its pull request merged or closed and the local branch holds nothing that is not on GitHub - its tip is the pull request's last head (`gh pr view <pr> --json headRefOid`), or an ancestor of it.
-   Run `git switch --detach` here first: git never deletes a branch a worktree has checked out.
+   Run `git fetch origin` and `git switch --detach origin/<default branch>` here first: git never deletes a branch a worktree has checked out, and a HEAD left on a squash-merged commit, which no branch holds once GitHub deletes the pull request's branch, makes the worktree look like it holds unpushed work in step 6.
    A branch with commits that never reached its pull request stays, and is named in the report.
    Never touch `pq-evidence`: every merged pull request's screenshots live there.
-4. **Write the state**: `settled_at` (UTC) on the series, so a later `/watch-stack` knows there is nothing to watch.
+4. **Write the state**: `settled_at` on the series, the time `date -u +%Y-%m-%dT%H:%M:%SZ` prints, never one you round or guess, so a later `/watch-stack` knows there is nothing to watch.
 5. **Report** in two or three lines: what merged, what closed unmerged, what was torn down, and anything kept and why.
 6. **Remove the worktree and end the session.**
-   A session that moved itself into its worktree with `EnterWorktree` leaves it with `ExitWorktree` (`remove`; never `discard_changes` - a worktree it refuses to remove holds changes, which go in the report instead).
+   A session that moved itself into its worktree with `EnterWorktree` leaves it with `ExitWorktree` (`remove`; never `discard_changes`).
+   If `ExitWorktree` refuses, call it again with `keep`, which moves this session to the main checkout, and from there run `git worktree remove <worktree path>`, without `--force`: git refuses a worktree with uncommitted or untracked changes by itself, and those go in the report instead; ignored files such as builds and logs do not stop it.
+   Then delete the branch `EnterWorktree` made for it (`worktree-<name>`) with `git branch -D`, only when `git merge-base --is-ancestor worktree-<name> origin/<default branch>` says it is in the default branch already; one that is not goes in the report.
    Then archive this session with `archive_session` on `self`, which stops it and removes a worktree the app made for it; Tom asked for this by starting the run, and the session is reopenable from the archive.
    Archiving ends the conversation, so it is the very last call: everything Tom needs is in the report before it.
+   Auto mode may deny any of these unattended: never retry a denied call or reach for another way round it.
+   End instead with what is left for Tom, exactly: the `git worktree remove <path>` and `git branch -D <branch>` commands to run from the main checkout, and "archive this session from the sidebar".
    When the state's `worktree` belongs to another session - the one that built the stack, when this is a `/watch-stack` session of its own - leave it, and say in the report that archiving that session removes it.
 
 ## Never
