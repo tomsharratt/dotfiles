@@ -6,7 +6,7 @@ argument-hint: "<the change>"
 
 # Plan a tweak
 
-Load the `pq-planning` skill first and follow it, and keep it short: one pull request unless it truly cannot be, and the fewest questions.
+Load the `planning` skill first and follow it, and keep it short: one pull request unless it truly cannot be, and the fewest questions.
 
 The doc is one tab: what changes and why, the files, how it is verified, and its Engineering row.
 

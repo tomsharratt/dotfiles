@@ -12,10 +12,9 @@ case "$(uname -s)" in
   *)      fonts_src="$HOME/.local/share/fonts" ;;
 esac
 
-# Don't pull volatile runtime files (herdr's sockets, logs, session state and
-# session snapshots) back into the repo, and keep --delete from clobbering
-# tracked files with them.
-config_excludes=(--exclude='*.sock' --exclude='*.log' --exclude='/session.json' --exclude='/release-notes.json' --exclude='/.plugins.lock' --exclude='/session-snapshots/')
+# Don't pull volatile runtime files (sockets, logs) back into the repo, and keep
+# --delete from clobbering tracked files with them.
+config_excludes=(--exclude='*.sock' --exclude='*.log')
 
 for dir in "$repo"/.config/*/; do
   [ -d "$dir" ] || continue
@@ -29,17 +28,6 @@ for dir in "$repo"/.config/*/; do
   fi
 done
 
-for f in "$repo"/.local/bin/*; do
-  [ -e "$f" ] || continue
-  name="$(basename "$f")"
-  src="$HOME/.local/bin/$name"
-  if [ -e "$src" ]; then
-    cp "$src" "$f"
-    echo "bin:    $src  →  .local/bin/$name"
-  else
-    echo "skip:   .local/bin/$name (not present in env)"
-  fi
-done
 
 for font in "$repo"/.local/share/fonts/*; do
   [ -e "$font" ] || continue

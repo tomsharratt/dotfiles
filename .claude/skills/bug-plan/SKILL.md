@@ -6,14 +6,14 @@ argument-hint: "<the bug>"
 
 # Plan a bug fix
 
-Load the `pq-planning` skill first and follow it.
+Load the `planning` skill first and follow it.
 
 Reproduce the bug first, end to end and as close to how the user met it as possible: the browser, prod data and logs where the bug lives.
 Find the root cause before any fix is discussed.
 
 The doc has two tabs.
 The Findings tab holds the reproduction (steps, expected, actual), the evidence with its ids and links, the root cause with `file:line`, and the fix options with the one chosen.
-The Engineering tab holds the pull-request line, often a single pull request, and the shared context, as `pq-planning` says.
+The Engineering tab holds the pull-request line, often a single pull request, and the shared context, as `planning` says.
 
 Containment or other manual steps go in a runbook note, and the plans they gate carry `Hold:`.
 

@@ -12,6 +12,7 @@ This starts that watch again: after the app quit or the Mac restarted, which sto
 
 1. The argument is a series name - the state file is then `~/.local/state/build-stack/<series>/state.json` - or a path to a state file.
    Read it: its `rows` are the stack, bottom first.
+   A state with `settled_at` has nothing left to watch: say so and stop.
 2. You change the stack's branches, so you need a worktree that is not the repository's main checkout (`git rev-parse --git-dir` and `git rev-parse --git-common-dir` differ), of the repository the rows' pull requests are in, with no uncommitted changes.
    The state's `worktree` is the one the series was built in; use this session's own worktree when it is that one or the other is gone.
    If this session is in the main checkout, stop and tell Tom to start one with a worktree.

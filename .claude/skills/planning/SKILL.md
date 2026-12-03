@@ -1,5 +1,5 @@
 ---
-name: pq-planning
+name: planning
 description: What every planning skill shares - where the repo is, the Claude Doc, revising from comments, the plan lines, and never building. Loaded by /feature-plan, /bug-plan, /tweak-plan and /build-stack; not for direct use.
 user-invocable: false
 ---

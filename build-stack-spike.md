@@ -3,6 +3,9 @@
 What each open question turned out to be, with the evidence.
 Updated as results land, so it survives a session ending mid-run.
 
+On 2026-12-02 this workflow replaced pq, `wt` and Herdr, which were removed from this repo the same day; mentions of them below are history.
+`wt evidence` became `.claude/skills/build-stack/bin/stack-evidence`, and `pq-planning` became `planning`.
+
 ## What was built
 
 - `.claude/skills/build-stack/` (linked into `~/.claude/skills/build-stack`):

@@ -62,7 +62,7 @@ An independent design review follows yours, so your own comparison is the first 
 Open exactly one pull request for this row, from your branch: the conductor reviews and links only the pull request on your branch.
 If the plan seems to need two, do it all in this one and say so in the description.
 
-Run `wt evidence <evidence directory>` from the worktree.
+Run `~/.claude/skills/build-stack/bin/stack-evidence <evidence directory>` from the worktree.
 It publishes every image in that directory and prints one markdown image line per file, to paste into the description.
 Open the pull request as a draft, against the branch it builds on: `gh pr create --draft --base <base branch>`.
 Its description has exactly this shape, which takes the place of any pull request template or format the repository asks for:
@@ -77,7 +77,7 @@ Write no other section: no summary, no test plan, no list of files - the commits
 Once the pull request is ready, the conductor puts a line ending in `<!-- build-stack:tier -->` at the very top of the description, saying how closely it needs reviewing; whenever you edit the description after that, leave that line as it is.
 
 The screenshots go side by side in two-column tables, never stacked one under another: stacked, a reviewer has to scroll between a before and its after.
-Give each screen or state a one-line caption in bold, then its table, with the image lines `wt evidence` printed in its cells.
+Give each screen or state a one-line caption in bold, then its table, with the image lines `stack-evidence` printed in its cells.
 Leave a blank line before and after every table: a line written straight under one is read as another of its rows.
 A screen with a before gets `| Before | After |`, one row per width, 1440 first.
 A new screen, with no before, gets `| 1440 | 390 |` instead, and a lone shot - one width, no before - shares a row with the next lone one, each header naming its screen.

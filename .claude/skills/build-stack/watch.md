@@ -17,7 +17,7 @@ A `<ci-monitor-event>` that arrives anyway changes nothing: do not act on it or 
    It polls every minute and exits only when there is something to act on.
 2. When it exits, read what it printed:
    - **exit 0** - something to act on: a JSON list of `events`, one per pull request, each with Tom's `comments`, a failed `ci` run, or a `conflict`. Handle them as below.
-   - **exit 3** - every pull request in the series has merged or closed. Stop watching, say so in one line, and finish.
+   - **exit 3** - every pull request in the series has merged or closed. Stop watching, and clean up as "When the stack has settled" says.
    - **exit 1** - GitHub has not answered for half an hour, or the state file is unreadable. Say so in one line, and start it again once; if it fails again, stop and say why.
 3. Once every event is handled, run `stack-watch ack <state file>`, which marks what it found as handled so it is never reported again, and go back to step 1.
 
@@ -43,7 +43,7 @@ The event part of the brief:
   > Tom left these comments: <each comment's kind, url, file and line for an inline one, and body>.
   > Do what each asks, as the contract's "Answering the review" says: fix, test, push, then answer an inline comment on its thread and resolve the thread when you fixed it, or answer a conversation comment or a review with one conversation comment that quotes it and says what you did and in which commit.
   > When you decline one, say why and leave its thread open.
-  > When a screen changed, retake its screenshots into a new directory, run `wt evidence <dir>`, and update the description's tables, leaving its first line (it ends in `<!-- build-stack:tier -->`) as it is.
+  > When a screen changed, retake its screenshots into a new directory, run `~/.claude/skills/build-stack/bin/stack-evidence <dir>`, and update the description's tables, leaving its first line (it ends in `<!-- build-stack:tier -->`) as it is.
 - **A failed CI run.**
   > CI failed on the head of this branch: <each failed check and its url>.
   > Read the logs (`gh run view <run> --log-failed`), fix the cause, test, and push.
@@ -67,7 +67,26 @@ So note the branch's head (`git rev-parse HEAD`) before you launch any subagent,
 with that row's own old head noted before its rebase, for the row above it.
 A rebase that conflicts goes to a subagent as a conflict event for that row.
 
+## When the stack has settled
+
+Once every pull request has merged or closed, nothing more will happen to the stack, so take down everything the run left behind - in this order, since each step needs the one before it to have left its things in place.
+
+1. **Stop the servers.** `preview_stop` every server this session started (`preview_list`), and any you started in the background: a repository's teardown cannot drop a database something is still connected to.
+2. **Tear down the environment** of every worktree the run set up - this session's, and the state's `worktree` when that is another one and still exists - the way the repository says - for supercast, `bin/preview-teardown --force` in the worktree, which drops its preview and test databases, flushes its Redis slot and removes its puma-dev entry and `.env.preview`.
+   Read its output: a database it could not drop is a step that failed, so stop there and say so.
+3. **Delete the stack's local branches**, each only when its pull request merged or closed and the local branch holds nothing that is not on GitHub - its tip is the pull request's last head (`gh pr view <pr> --json headRefOid`), or an ancestor of it.
+   Run `git switch --detach` here first: git never deletes a branch a worktree has checked out.
+   A branch with commits that never reached its pull request stays, and is named in the report.
+   Never touch `pq-evidence`: every merged pull request's screenshots live there.
+4. **Write the state**: `settled_at` (UTC) on the series, so a later `/watch-stack` knows there is nothing to watch.
+5. **Report** in two or three lines: what merged, what closed unmerged, what was torn down, and anything kept and why.
+6. **Remove the worktree and end the session.**
+   A session that moved itself into its worktree with `EnterWorktree` leaves it with `ExitWorktree` (`remove`; never `discard_changes` - a worktree it refuses to remove holds changes, which go in the report instead).
+   Then archive this session with `archive_session` on `self`, which stops it and removes a worktree the app made for it; Tom asked for this by starting the run, and the session is reopenable from the archive.
+   Archiving ends the conversation, so it is the very last call: everything Tom needs is in the report before it.
+   When the state's `worktree` belongs to another session - the one that built the stack, when this is a `/watch-stack` session of its own - leave it, and say in the report that archiving that session removes it.
+
 ## Never
 
-Never merge or close a pull request, never mark one draft, and never change a branch outside the stack.
+Never merge or close a pull request, never mark one draft, and never change a branch outside the stack - nor delete one, but as "When the stack has settled" says.
 Keep each turn short: handle, `ack`, start the watch again, end the turn.

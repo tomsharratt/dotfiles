@@ -3,7 +3,7 @@
 # ~/.claude/skills, and only ever replaces or prunes a link.
 #
 # The bug this pins: install.sh had no skills step at all, so the planning skills
-# (/feature-plan, /bug-plan, /tweak-plan, /queue and pq-planning) were never
+# (/feature-plan, /bug-plan, /tweak-plan and the shared planning skill) were never
 # installed and existed only inside this repo, as project skills. Every other
 # project went without them.
 #

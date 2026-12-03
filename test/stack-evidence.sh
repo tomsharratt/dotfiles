@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# test/wt-evidence.sh - `wt evidence <dir>`: publishing a directory of screenshots
+# test/stack-evidence.sh - the /build-stack skill's `stack-evidence <dir>`: publishing a directory of screenshots
 # to the one shared pq-evidence branch with plumbing, under the slug of the
 # worktree's branch, and printing the markdown.
 #
@@ -25,8 +25,8 @@ esac
 exit 1
 EOF
 # A `git` wrapper for the concurrency case: when the flag file exists, the
-# first `push` first advances the bare branch behind wt's back (a competitor
-# publishing between wt's fetch and its push), then runs the real push, which
+# first `push` first advances the bare branch behind the script's back (a competitor
+# publishing between the script's fetch and its push), then runs the real push, which
 # the bare repo rejects as a non-fast-forward.
 RACE_FLAG="$STUBBIN/.race"
 cat > "$STUBBIN/git" <<EOF
@@ -43,9 +43,8 @@ EOF
 chmod +x "$STUBBIN/gh" "$STUBBIN/git"
 export PATH="$STUBBIN:$PATH"
 
-# shellcheck source=/dev/null
-source "$HERE/../.local/bin/wt"
 sandbox_guard
+SE="$HERE/../.claude/skills/build-stack/bin/stack-evidence"
 
 pass=0 fail=0
 ok()  { pass=$((pass + 1)); }
@@ -82,10 +81,8 @@ if [ -n "\$tip" ]; then c=\$("$REALGIT" -C "$BARE" commit-tree "\$tree" -p "\$ti
 EOF
 
 tree_of() { "$REALGIT" -C "$BARE" ls-tree -r --name-only refs/heads/pq-evidence 2>/dev/null | sort | tr '\n' ' '; }
-# Every publish runs in a subshell, from the worktree: cmd_evidence sets its own
-# EXIT trap for its temporary index and clears it afterwards, which would drop
-# this file's cleanup trap if it ran in this shell.
-publish() { ( cd "$REPO" && main evidence "$@" ); }
+# Every publish runs from the worktree, the way an implementer runs it.
+publish() { ( cd "$REPO" && "$SE" "$@" ); }
 
 A=$(mktemp -d); B=$(mktemp -d)
 
@@ -139,12 +136,12 @@ eq "$(tree_of)" "other/theirs.png tom-alpha/01-home-after.png tom-alpha/02-home 
 eq "$("$REALGIT" -C "$BARE" log -2 --format=%s refs/heads/pq-evidence | tail -1)" "evidence: other" "built on theirs"
 
 echo "== refusals ==" >&2
-( cd "$REPO" && main evidence ) >/dev/null 2>"$ERR" && bad "no directory must fail" || ok
-has "$(cat "$ERR")" "usage: wt evidence <dir>" "and say how to call it"
+( cd "$REPO" && "$SE" ) >/dev/null 2>"$ERR" && bad "no directory must fail" || ok
+has "$(cat "$ERR")" "usage: stack-evidence <dir>" "and say how to call it"
 EMPTY=$(mktemp -d)
 ( publish "$EMPTY" ) >/dev/null 2>"$ERR" && bad "nothing to publish must fail" || ok
 has "$(cat "$ERR")" "nothing to publish" "and say so"
-( cd / && main evidence "$A" ) >/dev/null 2>"$ERR" && bad "outside a worktree it must die" || ok
+( cd / && "$SE" "$A" ) >/dev/null 2>"$ERR" && bad "outside a worktree it must die" || ok
 has "$(cat "$ERR")" "inside a git worktree" "and say where to run it"
 "$REALGIT" -C "$REPO" switch -q --detach
 ( publish "$A" ) >/dev/null 2>"$ERR" && bad "a detached worktree has no slug, so it must die" || ok

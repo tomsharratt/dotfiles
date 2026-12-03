@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# stack-evidence <dir> - publish the screenshots in <dir> for a pull request
+# description, and print the markdown image lines to paste. Run it inside the
+# worktree whose branch the pull request is on.
+#
+# Screenshots are what let a pull request be judged without checking it out, and
+# a description can only show an image that has a URL. This gives them one: it
+# publishes them to a single branch, `pq-evidence`, in the repo of the worktree it
+# is run from, under the slug of that worktree's branch.
+#
+# The branch keeps its old name, because every merged pull request published
+# before points its images at it. One branch for every pull request rather than one
+# each, so nothing accumulates in the branch list - and never deleted, by a cleanup
+# or anything else, for the same reason. GitHub's `raw` URLs on a private repo
+# resolve for anyone who can see the repo.
+#
+# All plumbing, against a TEMPORARY index: nothing is checked out, the worktree's
+# own index and tree are never touched, and uncommitted work is not in the way. A
+# non-fast-forward rejection - two publishing at once - refetches and rebuilds,
+# three times at most. Re-running replaces the slug's files rather than appending,
+# so a second pass after a fix is idempotent.
+#
+# stdout is the markdown and nothing else; what happened goes to stderr.
+set -uo pipefail
+
+EVIDENCE_BRANCH=pq-evidence
+
+msg() { printf 'stack-evidence: %s\n' "$*" >&2; }
+die() { printf 'stack-evidence: %s\n' "$*" >&2; exit 1; }
+cur_branch() { git -C "$1" rev-parse --abbrev-ref HEAD 2>/dev/null; }
+# Hostname-safe slug from a branch name, the same one earlier pull requests' images were published under.
+slugify() { printf '%s' "$1" | tr '[:upper:]/' '[:lower:]-' | tr -c 'a-z0-9-' '-' | sed -E 's/-+/-/g; s/^-|-$//g'; }
+
+evidence() {
+  local src=${1:-} wt branch slug f files="" n=0
+  [ -n "$src" ] || die "usage: stack-evidence <dir> - the directory holding the screenshots"
+  [ -d "$src" ] || die "no such directory: $src"
+  wt=$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null) || die "run this inside a git worktree"
+  branch=$(cur_branch "$wt")
+  [ -n "$branch" ] && [ "$branch" != HEAD ] || die "this worktree is on no branch - check out the pull request's branch first"
+  slug=$(slugify "$branch")
+  for f in "$src"/*.png "$src"/*.jpg "$src"/*.jpeg "$src"/*.gif "$src"/*.webp; do
+    [ -f "$f" ] || continue
+    files="$files$f"$'\n'; n=$((n + 1))
+  done
+  [ "$n" -gt 0 ] || die "nothing to publish - no images in $src"
+
+  # Resolved before anything is pushed: the image lines need it, and a push with
+  # no lines to show for it would leave the caller with no way to use it.
+  local owner_repo
+  owner_repo=$(cd "$wt" && gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null)
+  [ -n "$owner_repo" ] || die "could not read the GitHub repository name (gh repo view) - the image urls need it"
+
+  local ev=$EVIDENCE_BRANCH idx parent tree commit blob try ok=0 pargs
+  local ssh="${GIT_SSH_COMMAND:-ssh -o ConnectTimeout=5 -o BatchMode=yes}"
+  idx=$(mktemp "${TMPDIR:-/tmp}/stack-evidence.XXXXXX") || die "could not make a temporary index"
+  # shellcheck disable=SC2064  # the path is fixed now, on purpose
+  trap "rm -f '$idx'" EXIT
+  for try in 1 2 3; do
+    rm -f "$idx"
+    # The branch may not exist yet, so a failed fetch is fine here; an unreachable
+    # remote is caught by the push below instead.
+    GIT_SSH_COMMAND=$ssh git -C "$wt" fetch --quiet origin "+refs/heads/$ev:refs/remotes/origin/$ev" 2>/dev/null || true
+    parent=$(git -C "$wt" rev-parse --verify --quiet "refs/remotes/origin/$ev" 2>/dev/null) || parent=""
+    pargs=()
+    if [ -n "$parent" ]; then
+      GIT_INDEX_FILE=$idx git -C "$wt" read-tree "$parent" || die "could not read $ev into a temporary index"
+      # Replace, not append: whatever this slug published before goes first.
+      GIT_INDEX_FILE=$idx git -C "$wt" ls-files -z --full-name -- "$slug/" 2>/dev/null \
+        | GIT_INDEX_FILE=$idx git -C "$wt" update-index -z --force-remove --stdin 2>/dev/null || true
+      pargs=(-p "$parent")
+    else
+      GIT_INDEX_FILE=$idx git -C "$wt" read-tree --empty || die "could not create a temporary index"
+    fi
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      blob=$(git -C "$wt" hash-object -w "$f") || die "could not store $f"
+      GIT_INDEX_FILE=$idx git -C "$wt" update-index --add --cacheinfo "100644,$blob,$slug/$(basename "$f")" \
+        || die "could not add $f to the index"
+    done <<<"$files"
+    tree=$(GIT_INDEX_FILE=$idx git -C "$wt" write-tree) || die "could not write the evidence tree"
+    commit=$(git -C "$wt" commit-tree "$tree" ${pargs[@]+"${pargs[@]}"} -m "evidence: $slug") || die "could not write the evidence commit"
+    # No --force, deliberately: a rejected push means somebody else published
+    # since the fetch above, and the right answer is to rebuild on top of them.
+    if GIT_SSH_COMMAND=$ssh git -C "$wt" push --quiet origin "$commit:refs/heads/$ev" 2>/dev/null; then
+      ok=1; break
+    fi
+    [ "$try" -lt 3 ] && msg "$slug: push of $ev was rejected (another publish got there first?) - rebuilding"
+  done
+  rm -f "$idx"; trap - EXIT
+  [ "$ok" = 1 ] || die "$slug: could not push $ev after 3 attempts - is origin reachable?"
+  msg "$slug: published $n file(s) to $ev/$slug/ (${commit:0:7})"
+
+  # stdout is the markdown, and only the markdown - the caller pastes it.
+  local b
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    b=$(basename "$f")
+    printf '![%s](https://github.com/%s/raw/%s/%s/%s)\n' "$b" "$owner_repo" "$ev" "$slug" "${b// /%20}"
+  done <<<"$files"
+}
+
+evidence "$@"

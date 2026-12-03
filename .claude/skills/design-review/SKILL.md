@@ -14,16 +14,16 @@ A finding is a difference a careful designer would point at: layout, spacing, si
 
 ## What you are given
 
-Read the arguments, then the brief appended to your system prompt if there is one: a brief from `pq` names the pull request, the design files, the app's url, the output directory and what to compare against, and it outranks anything you would otherwise work out.
+Read the arguments, then any brief you were given: a brief from `/build-stack` names the pull request, the design files, the app's url and the output directory, and it outranks anything you would otherwise work out.
 
 Without a brief, work these out:
 
 - **The change.** A pull request number or branch from the arguments, else the current branch and its pull request (`gh pr view --json number,title,body,headRefName,baseRefName,files`).
 - **The reference.** Design files or directories from the arguments, else the paths on the plan's `Design file:` lines, else design files the pull request body links to.
   The reference is a design board: an HTML page (often `*.dc.html`) drawn as a board of frames, each frame a screen or a state, usually a `<figure>` with a `figcaption` or a heading naming it.
-- **The app.** `--url`, else the worktree's own url (`wt run printenv WT_URL`, or the repository's docs), else ask.
+- **The app.** `--url`, else the worktree's own url - the one its setup printed, or the repository's docs (supercast's is `https://app.<name>.test`, from `LOCAL_DOMAIN` in its `.env.preview`) - else ask.
   Log in the way the repository's docs, seeds or browser-testing skill say to for development - supercast's `.claude/skills/browser-test/SKILL.md` reads the emailed login code with its `scripts/login-code.sh`.
-  Never use `wt open`: it opens the user's own browser, not yours.
+  Never open the app in the user's own browser: use yours.
 - **The output directory.** `--out`, else a new one made with `mktemp -d`.
   Write screenshots and notes only there, never inside the repository.
 

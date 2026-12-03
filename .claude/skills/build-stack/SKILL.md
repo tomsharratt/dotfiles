@@ -17,7 +17,7 @@ Everything this skill refers to sits beside it in `~/.claude/skills/build-stack/
 
 - `contract.md` - the delivery contract every implementer follows.
 - `watch.md` - how the stack is watched once it is built, and how each thing found is handled.
-- `bin/stack-link`, `bin/stack-tier` and `bin/stack-watch` - linking a pull request into its stack, labelling its review tier, and polling the stack for what needs acting on.
+- `bin/stack-link`, `bin/stack-tier`, `bin/stack-watch` and `bin/stack-evidence` - linking a pull request into its stack, labelling its review tier, polling the stack for what needs acting on, and publishing screenshots for a description.
 
 ## The app's Auto-fix is not this run's
 
@@ -35,7 +35,7 @@ A manifest goes straight to section 2's reading of the plan files.
 
 From a doc:
 
-1. Load the `pq-planning` skill and read only its section 3, the doc's Engineering part, and its section 6, the plan lines; load the docs skill before any docs call.
+1. Load the `planning` skill and read only its section 3, the doc's Engineering part, and its section 6, the plan lines; load the docs skill before any docs call.
    Read the doc's Engineering part: the pull-request line, the manifest path below it, and the shared context and evidence.
    The doc is the source, not anything you remember.
 2. Write one plan file per row.
@@ -141,7 +141,7 @@ Launch these together, each a general-purpose subagent with nothing but its brie
 Set the row `answering`, and send the implementer (`SendMessage` to its agent id, which keeps its context):
 
 > The reviews of #<pr> are in. Answer them as the contract's "Answering the review" says: the code review's inline threads<, the security report at <url>><, the design review at <url>>.
-> Fix what is worth fixing, run the tests, push, and when a screen changed, retake its screenshots, run `wt evidence` again and update the description's tables.
+> Fix what is worth fixing, run the tests, push, and when a screen changed, retake its screenshots, run `~/.claude/skills/build-stack/bin/stack-evidence` again and update the description's tables.
 > Then report back as before.
 
 Wait for its report.
