@@ -73,6 +73,8 @@ The working tree must be clean.
 Run `git fetch origin`, and read the default branch from `git symbolic-ref refs/remotes/origin/HEAD`.
 Name each row's branch `<prefix><slug>`, where the prefix is the one this repository's recent branches use (`git branch -r --sort=-committerdate`, such as `tom/`) and the slug is the plan's title, lower case, hyphenated, at most five words.
 
+Name this session after the work, so Tom can find it in the sidebar: load the app's `set_session_title` tool (`ToolSearch` with `select:mcp__ccd_session_mgmt__set_session_title`) and call it on `self` with the manifest's `title`.
+If the app declines - Tom named the session himself - keep his name.
 Keep the Mac awake for the run: load the app's `request_keep_awake` tool (`ToolSearch` with `select:mcp__ccd_host__request_keep_awake`) and call it.
 Tell Tom, in two or three lines, the series, the rows, and that the run continues on its own from here.
 Then start, and ask him nothing more: nobody is watching.

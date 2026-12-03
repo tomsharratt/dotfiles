@@ -16,5 +16,6 @@ This starts that watch again: after the app quit or the Mac restarted, which sto
 2. You change the stack's branches, so you need a worktree that is not the repository's main checkout (`git rev-parse --git-dir` and `git rev-parse --git-common-dir` differ), of the repository the rows' pull requests are in, with no uncommitted changes.
    The state's `worktree` is the one the series was built in; use this session's own worktree when it is that one or the other is gone.
    If this session is in the main checkout, stop and tell Tom to start one with a worktree.
-3. Then follow `~/.claude/skills/build-stack/watch.md`.
+3. Name this session after the series: `set_session_title` on `self` (load it with `ToolSearch`, `select:mcp__ccd_session_mgmt__set_session_title`) with the manifest's `title` (the state's `manifest`) and " - watching" after it; if the app declines, keep the name it has.
+4. Then follow `~/.claude/skills/build-stack/watch.md`.
    Its first pass reports everything newer than each row's `comments_seen_at`, so comments left while nothing was watching are handled too.

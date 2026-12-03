@@ -31,13 +31,15 @@ When the repository has an app (your brief gives its url, or `.claude/launch.jso
 set up this worktree's own environment first, the way the repository says - its CLAUDE.md, its docs or its preview skill name a setup script; for supercast it is `bin/preview-setup`, which writes `.env.preview`, and run it yourself, since its `/preview` skill is Tom's to start.
 Never start the app in a worktree that has not been set up: it would serve the main checkout's database and data, which are Tom's.
 Then start it - with the browser pane's `preview_start` when `.claude/launch.json` serves it on the port the setup chose, else with the repository's own server script in the background - and use the url the setup printed (supercast's is `https://app.<worktree>.test`, through puma-dev), not a bare port.
-Sign in the way the repository says - its CLAUDE.md, its docs, or a browser-testing skill: for supercast, the "Signing in" steps in `.claude/skills/browser-test/SKILL.md`, which read the emailed login code with `.claude/skills/browser-test/scripts/login-code.sh <email>`.
+Sign in the way the repository says - its CLAUDE.md, its docs, or a browser-testing skill: for supercast, the "Login" steps in `.claude/skills/browser-test/SKILL.md`, which read the emailed login code with `.claude/skills/browser-test/scripts/login-code.sh <email>`, done with `chrome-devtools-axi` (below), never the Claude in Chrome tools its "Drive Chrome" section names: that is Tom's own browser.
 A path behind a sign-in is not verified until you have walked it signed in; never skip it because the login is a code.
 Before changing any screen the plan names, capture it as it is today.
 Walk every user-facing path the change touches, in the browser, the way a user would.
 Be picky: anything that looks off gets fixed, even when the plan did not name it.
 
-Screenshots are files, so take them with `chrome-devtools-axi`, not the browser pane (its screenshots never reach the disk):
+Drive the browser only with `chrome-devtools-axi` - every page, click, measurement and screenshot.
+The browser pane is only for `preview_start`, `preview_list` and `preview_stop`: never open a page in it, since it asks Tom to allow each new site, and nobody is there to answer, so the run stops until morning.
+Its screenshots never reach the disk either, and screenshots are files:
 `chrome-devtools-axi open <url>`, `chrome-devtools-axi emulate --viewport "1440x900x1"` (or `"390x844x1"`) to set the width, and `chrome-devtools-axi screenshot <file>`.
 Set the width with `emulate`, never `resize`: `resize` quietly clamps the width to what the window allows, so a 390px screenshot comes out wider without saying so.
 Prefix every `chrome-devtools-axi` command with `CHROME_DEVTOOLS_AXI_SESSION=<your branch's slug>` so you never drive another agent's browser, and with `CHROME_DEVTOOLS_AXI_CHROME_ARGS=--ignore-certificate-errors` so a local `.test` certificate does not stop it.

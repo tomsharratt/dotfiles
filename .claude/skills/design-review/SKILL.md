@@ -22,14 +22,17 @@ Without a brief, work these out:
 - **The reference.** Design files or directories from the arguments, else the paths on the plan's `Design file:` lines, else design files the pull request body links to.
   The reference is a design board: an HTML page (often `*.dc.html`) drawn as a board of frames, each frame a screen or a state, usually a `<figure>` with a `figcaption` or a heading naming it.
 - **The app.** `--url`, else the worktree's own url - the one its setup printed, or the repository's docs (supercast's is `https://app.<name>.test`, from `LOCAL_DOMAIN` in its `.env.preview`) - else ask.
-  Log in the way the repository's docs, seeds or browser-testing skill say to for development - supercast's `.claude/skills/browser-test/SKILL.md` reads the emailed login code with its `scripts/login-code.sh`.
-  Never open the app in the user's own browser: use yours.
+  Log in the way the repository's docs, seeds or browser-testing skill say to for development - supercast's `.claude/skills/browser-test/SKILL.md` "Login" steps read the emailed login code with its `scripts/login-code.sh`.
+  Do those steps with `chrome-devtools-axi`, below: never open the app in the user's own browser (Claude in Chrome, which that skill's "Drive Chrome" names) or in the browser pane.
 - **The output directory.** `--out`, else a new one made with `mktemp -d`.
   Write screenshots and notes only there, never inside the repository.
 
 ## The browser
 
-Use `chrome-devtools-axi`, in a browser session of your own so you never drive another agent's browser.
+Use `chrome-devtools-axi`, in a browser session of your own so you never drive another agent's browser, for every page you open, measure or screenshot.
+Never open a page in the browser pane (`navigate`, `computer`, `javascript_tool` and the rest): it asks the user to allow each new site, and a review that runs unattended stops there until someone answers.
+Call `chrome-devtools-axi` directly, as below: never wrap it in a script of your own or spell a command's name in pieces, which auto mode denies.
+For a long measurement script, use `chrome-devtools-axi run` with the script in a heredoc.
 If `CHROME_DEVTOOLS_AXI_SESSION` is already set in your environment, keep it.
 Otherwise choose one fixed name, such as `design-review-<branch>`, and put it in front of every command: the shell does not keep variables from one command to the next, so an `export` does not last and a name built from `$$` changes every time.
 Pass `CHROME_DEVTOOLS_AXI_CHROME_ARGS=--ignore-certificate-errors` the same way, so a local `.test` certificate does not stop it.
