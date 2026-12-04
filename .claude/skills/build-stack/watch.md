@@ -48,6 +48,7 @@ The event part of the brief:
   > CI failed on the head of this branch: <each failed check and its url>.
   > Read the logs (`gh run view <run> --log-failed`), fix the cause, test, and push.
   > A failure that is clearly flaky - it passes locally and the log shows a timeout or an unrelated service - gets one `gh run rerun <run> --failed` and a conversation comment saying so.
+  > A failed run of the workflow that deploys the `preview` label's environment is not this branch's to fix unless its log shows the app itself failing to build: rerun it once with `gh run rerun <run> --failed`, and if it fails again, say so in a conversation comment and change nothing.
 - **A conflict.**
   > The pull request no longer merges into its base, `<base>` (GitHub retargets a pull request when the one below it merges, so this is its current base).
   > Rebase onto `origin/<base>` - never merge it in - resolve the conflicts, run the tests, and push with `git push --force-with-lease --force-if-includes`.

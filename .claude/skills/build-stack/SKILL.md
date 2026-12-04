@@ -60,7 +60,7 @@ A plan asks for a security review when its text says to run `/security-review`.
 
 The state file is `~/.local/state/build-stack/<series>/state.json`.
 Create it if it is missing; it is how a second `/build-stack` on the same manifest picks up where the first stopped, so write it after every step below, never only at the end.
-Per row it holds: `n`, `plan`, `branch`, `base`, `pr`, `url`, `status` (`implementing`, `reviewing`, `answering`, `ci`, `ready`, `stuck`, `held`), `agent` (the implementer's agent id), `design_rounds`, `review_windows` (each review's start and end time, UTC), `comments_seen_at`, and `needs_you`.
+Per row it holds: `n`, `plan`, `branch`, `base`, `pr`, `url`, `status` (`implementing`, `reviewing`, `answering`, `ci`, `ready`, `stuck`, `held`), `agent` (the implementer's agent id), `design_rounds`, `design_head`, `review_windows` (each review's start and end time, UTC), `comments_seen_at`, and `needs_you`.
 A row whose status is `ready` is done: skip it.
 A row with a pull request that is not `ready` resumes at the step its status names; if its implementer cannot be reached with `SendMessage` any more, start a fresh one with the same brief plus "the pull request already exists: pick it up and carry on".
 
@@ -149,9 +149,13 @@ Set the row `answering`, and send the implementer (`SendMessage` to its agent id
 Wait for its report.
 
 **The design loop.**
-When the design review found any must-fix difference, run the design review again once the implementer has answered it, and answer again, until the verdict has no must-fix finding.
-Three rounds at most; count them in `design_rounds`.
-Whatever is still different after the third goes in `needs_you` and under the description's `## Needs you`, and the row's tier is at least `visual` - `stack-tier` keeps a planned `deep` or `skim`.
+The last design review must have seen the screens the row is marked ready with.
+Record the head each round reviewed (`gh pr view <pr> --json headRefOid`) as the row's `design_head`.
+Whenever the head has moved since and the diff from `design_head` changes anything that draws a screen - a view, a component, a style, a script, copy - run the design review again, whatever moved it: answering the design review, the code review, or a failing check.
+The implementer answers each round's findings as above, three rounds at most; count them in `design_rounds`.
+When the third answer changed a screen, one more review, of the final screens, is the last, and nobody answers it.
+Whatever the last review still finds goes in `needs_you` and under the description's `## Needs you`, and the row's tier is at least `visual` - `stack-tier` keeps a planned `deep` or `skim`.
+So does any commit that changes a screen after that last review: name it as not design-reviewed.
 
 ### CI
 
@@ -162,6 +166,9 @@ When one fails, send the implementer the failed checks' names and their log urls
 After three failed fixes, set the row `stuck`, record why, and stop the series.
 
 ### Ready
+
+Check the design loop once more first: a fix for a failing check comes after it, and can change a screen.
+When that check leads to a push, go back to CI: a row is marked ready only at a head that both its last design review and its checks have passed.
 
 1. When the base is not the default branch, link the row into the stack: `~/.claude/skills/build-stack/bin/stack-link <previous row's pr> <pr>`.
    Any outcome but 0 leaves a plain chained pull request, which still works: note it in `needs_you` and carry on.
@@ -174,7 +181,11 @@ After three failed fixes, set the row `stuck`, record why, and stop the series.
 ## 5. Report, then watch
 
 When every row is `ready`, nothing more is built.
-Stop the dev servers you started (`preview_stop`), and report: one table - row, pull request (linked), tier, status, needs you - then the rows that did not get to `ready` and why.
+When the repository deploys a preview environment for a pull request labelled `preview` - a workflow in `.github/workflows/` that runs on `pull_request` `labeled` for it, as supercast's `preview.yml` does - add that label to the series' last pull request only, `gh pr edit <pr> --add-label preview`: it holds every row's changes, so Tom tests the whole series there, and each preview costs a deploy.
+The workflow comments the preview's url on that pull request, deploys again on each push, and tears it down when the pull request closes.
+A run that stopped early labels nothing: its last pull request is not the series' last.
+A label that cannot be added - the repository has none called `preview` - goes in the report, and stops nothing.
+Stop the dev servers you started (`preview_stop`), and report: one table - row, pull request (linked), tier, status, needs you - then the rows that did not get to `ready` and why, and which pull request got the `preview` label.
 Keep it to what Tom has to read: the pull requests say the rest.
 A run that stopped early (a hold, a stuck row) reports the same way and still watches the rows it opened.
 
