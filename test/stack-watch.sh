@@ -53,7 +53,8 @@ cat > "$STATE" <<'EOF'
     "ready_at": "2026-12-02T10:00:00Z",
     "review_windows": [["2026-12-02T09:00:00Z", "2026-12-02T09:30:00Z"]] },
   { "n": 2, "pr": 16, "url": "https://github.com/acme/app/pull/16", "branch": "tom/b", "base": "tom/a",
-    "comments_seen_at": "2026-12-02T11:00:00Z" },
+    "comments_seen_at": "2026-12-02T11:00:00Z",
+    "review_windows": [{"start": "2026-12-02T11:40:00Z", "end": "2026-12-02T11:50:00Z"}] },
   { "n": 3, "plan": "not opened yet" }
 ] }
 EOF
@@ -91,10 +92,11 @@ cat > "$FX/15.reviews" <<'EOF'
 EOF
 cat > "$FX/16.issue" <<'EOF'
 [ {"id": 10, "user": {"login": "tom", "type": "User"}, "created_at": "2026-12-02T10:30:00Z", "html_url": "x", "body": "handled by the conductor during the build"},
-  {"id": 11, "user": {"login": "tom", "type": "User"}, "created_at": "2026-12-02T11:30:00Z", "html_url": "x", "body": "Make the title shorter"} ]
+  {"id": 11, "user": {"login": "tom", "type": "User"}, "created_at": "2026-12-02T11:30:00Z", "html_url": "x", "body": "Make the title shorter"},
+  {"id": 12, "user": {"login": "tom", "type": "User"}, "created_at": "2026-12-02T11:45:00Z", "html_url": "x", "body": "a re-review's finding, inside a {start, end} window"} ]
 EOF
 run check "$STATE"; eq "$?" "0" "something to act on exits 0"
-eq "$(ids)" "2 6 7 9 11" "only Tom's and the teammate's: not the review window's, not marked, not a bot, not an empty review wrapper, not before since"
+eq "$(ids)" "2 6 7 9 11" "only Tom's and the teammate's: not a review window's (either shape), not marked, not a bot, not an empty review wrapper, not before since"
 eq "$(jq -r '.events[0].comments[] | select(.id == 7) | "\(.kind) \(.path):\(.line)"' "$DIR/out")" "inline a.css:4" "an inline comment keeps its place"
 [ -f "$DIR/watch-events.json" ] && ok || bad "the pass is kept beside the state, for ack"
 eq "$(jq -r '.ack["1"].comments_seen_at' "$DIR/watch-events.json")" "2026-12-02T10:11:00Z" "the ack moves row 1 to its newest comment"
@@ -107,6 +109,17 @@ eq "$(jq -r '.rows[0].review_windows | length' "$STATE")" "1" "and nothing else 
 [ -f "$DIR/watch-events.json" ] && bad "ack consumes the events file" || ok
 run check "$STATE"; eq "$?" "10" "what was acknowledged is never reported again"
 run ack "$STATE"; [ "$?" = 1 ] && ok || bad "ack with nothing to acknowledge fails"
+
+echo "== a row it cannot judge stops it, never passes as quiet ==" >&2
+cp "$STATE" "$DIR/good.json"
+jq '.rows[0].review_windows = ["not a window"]' "$DIR/good.json" > "$STATE"
+echo '[ {"id": 13, "user": {"login": "tom", "type": "User"}, "created_at": "2026-12-02T12:00:00Z", "html_url": "x", "body": "a comment that makes it judge the windows"} ]' > "$FX/15.issue"
+run check "$STATE"; eq "$?" "1" "a jq failure exits 1, not 10"
+grep -q "could not judge row 1 (#15)" "$DIR/err" && ok || bad "and names the row: $(cat "$DIR/err")"
+cp "$DIR/good.json" "$STATE"
+run check "$STATE"; eq "$?" "0" "with the state fixed, the comment is reported"
+eq "$(ids)" "13" "only the new one"
+run ack "$STATE"
 
 echo "== CI: only once it has all finished, then once per failure ==" >&2
 view 16 OPEN MERGEABLE "$RUNNING"

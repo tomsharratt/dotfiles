@@ -60,7 +60,7 @@ A plan asks for a security review when its text says to run `/security-review`.
 
 The state file is `~/.local/state/build-stack/<series>/state.json`.
 Create it if it is missing; it is how a second `/build-stack` on the same manifest picks up where the first stopped, so write it after every step below, never only at the end.
-Per row it holds: `n`, `plan`, `branch`, `base`, `pr`, `url`, `status` (`implementing`, `reviewing`, `answering`, `ci`, `ready`, `stuck`, `held`), `agent` (the implementer's agent id), `design_rounds`, `design_head`, `review_windows` (each review's start and end time, UTC), `comments_seen_at`, and `needs_you`.
+Per row it holds: `n`, `plan`, `branch`, `base`, `pr`, `url`, `status` (`implementing`, `reviewing`, `answering`, `ci`, `ready`, `stuck`, `held`), `agent` (the implementer's agent id), `design_rounds`, `design_head`, `review_windows` (one `{start, end}` per review, UTC), `comments_seen_at`, and `needs_you`.
 A row whose status is `ready` is done: skip it.
 A row with a pull request that is not `ready` resumes at the step its status names; if its implementer cannot be reached with `SendMessage` any more, start a fresh one with the same brief plus "the pull request already exists: pick it up and carry on".
 
@@ -70,6 +70,7 @@ You run in the session's own worktree, never the repository's main checkout: `gi
 The repository is the one each plan's `Repo:` line names, or this one when it names none; every row must be in this repository - a row for another repository is a series of its own, so stop at it and say so.
 `Repo:` names the main checkout, so compare it with this worktree's main checkout, the first entry of `git worktree list`, never with the worktree's own path.
 The working tree must be clean.
+This session is isolated in its worktree, so Claude Code refuses a shell command it cannot verify stays inside it: write your own commands as the contract's "Commands" section says, as the rows do.
 Run `git fetch origin`, and read the default branch from `git symbolic-ref refs/remotes/origin/HEAD`.
 Name each row's branch `<prefix><slug>`, where the prefix is the one this repository's recent branches use (`git branch -r --sort=-committerdate`, such as `tom/`) and the slug is the plan's title, lower case, hyphenated, at most five words.
 
@@ -180,10 +181,11 @@ When that check leads to a push, go back to CI: a row is marked ready only at a 
 
 ## 5. Report, then watch
 
-When every row is `ready`, nothing more is built.
-When the repository deploys a preview environment for a pull request labelled `preview` - a workflow in `.github/workflows/` that runs on `pull_request` `labeled` for it, as supercast's `preview.yml` does - add that label to the series' last pull request only, `gh pr edit <pr> --add-label preview`: it holds every row's changes, so Tom tests the whole series there, and each preview costs a deploy.
+When every row is `ready`, or the run stopped at a held row, nothing more is built.
+When the repository deploys a preview environment for a pull request labelled `preview` - a workflow in `.github/workflows/` that runs on `pull_request` `labeled` for it, as supercast's `preview.yml` does - add that label to the top of the stack only, the last pull request built, with `gh pr edit <pr> --add-label preview`: it holds every row's changes so far, so Tom tests them together there, and each preview costs a deploy.
 The workflow comments the preview's url on that pull request, deploys again on each push, and tears it down when the pull request closes.
-A run that stopped early labels nothing: its last pull request is not the series' last.
+When a later run builds rows above a labelled pull request, move the label up: add it to the new top, then take it off the one below with `--remove-label preview`, which tears that environment down.
+A run that stopped at a stuck row labels nothing new: the rows above it were never built.
 A label that cannot be added - the repository has none called `preview` - goes in the report, and stops nothing.
 Stop the dev servers you started (`preview_stop`), and report: one table - row, pull request (linked), tier, status, needs you - then the rows that did not get to `ready` and why, and which pull request got the `preview` label.
 Keep it to what Tom has to read: the pull requests say the rest.

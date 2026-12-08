@@ -23,9 +23,23 @@ GitHub rebases branches itself when a pull request below this one in a stack mer
 If a push is rejected, origin has moved: run `git pull --rebase --autostash origin <your branch>`, then push again.
 Never merge another branch into this one: a stacked pull request needs a linear history to merge, so bring in a moved base by rebasing.
 
+## Commands
+
+The worktree is guarded: Claude Code refuses a shell command it cannot verify stays inside it, and every refusal costs you a turn.
+So write commands it can read:
+
+- Create and change files with the Write and Edit tools - never a heredoc, `sed -i`, or a script that edits files.
+- Run each git command on its own, from the worktree as it is: never chained with another command, never after a `cd`, never with `git -C`.
+- Never `export PATH`, `source` or `.` a file, or `eval`. This shell already has the repository's tools on its PATH, so advice to export PATH is for other shells.
+  To run code against this worktree's app, use the repository's own runner, which loads the worktree's settings - supercast's is `.claude/skills/browser-test/scripts/runner.sh '<ruby>'`; a plain `bin/rails runner` reads the main checkout's database, which is Tom's.
+- Measure a page with a script you write with the Write tool and run as `chrome-devtools-axi run < <script file>`, never with `chrome-devtools-axi eval`, which is refused for its name.
+- Send long text to `gh` on standard input, in a command of its own: `gh pr comment <pr> --body-file - <<'EOF'`, and the same for `gh pr create` and `gh pr edit`.
+
 ## Verifying, before the pull request
 
-Run the repository's tests and lint, per its conventions.
+Run the repository's tests and lint, per its conventions, with its own test command as it is.
+Never point the tests at a database you create or name yourself (a `DATABASE_URL` of your own): the teardown drops only the databases the setup made, so yours stay behind.
+Supercast's `bin/rspec` already runs on this worktree's own test databases once `bin/preview-setup` has run.
 
 When the repository has an app (your brief gives its url, or `.claude/launch.json` names a server):
 set up this worktree's own environment first, the way the repository says - its CLAUDE.md, its docs or its preview skill name a setup script; for supercast it is `bin/preview-setup`, which writes `.env.preview`, and run it yourself, since its `/preview` skill is Tom's to start.
