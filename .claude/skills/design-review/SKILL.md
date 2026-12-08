@@ -32,7 +32,8 @@ Without a brief, work these out:
 Use `chrome-devtools-axi`, in a browser session of your own so you never drive another agent's browser, for every page you open, measure or screenshot.
 Never open a page in the browser pane (`navigate`, `computer`, `javascript_tool` and the rest): it asks the user to allow each new site, and a review that runs unattended stops there until someone answers.
 Call `chrome-devtools-axi` directly, as below: never wrap it in a script of your own or spell a command's name in pieces, which auto mode denies.
-For a long measurement script, use `chrome-devtools-axi run` with the script in a heredoc.
+Measure with a script you write with the Write tool, in the output directory, and run as `chrome-devtools-axi run < <script file>`.
+Never use `chrome-devtools-axi eval`, or `run` with a heredoc: in a worktree session Claude Code refuses both, since it cannot verify them.
 If `CHROME_DEVTOOLS_AXI_SESSION` is already set in your environment, keep it.
 Otherwise choose one fixed name, such as `design-review-<branch>`, and put it in front of every command: the shell does not keep variables from one command to the next, so an `export` does not last and a name built from `$$` changes every time.
 Pass `CHROME_DEVTOOLS_AXI_CHROME_ARGS=--ignore-certificate-errors` the same way, so a local `.test` certificate does not stop it.
@@ -42,7 +43,7 @@ chrome-devtools-axi open <url>                      # a page, or file:///path/to
 chrome-devtools-axi emulate --viewport "1440x900x1" # set widths with emulate, never resize, which clamps silently
 chrome-devtools-axi snapshot                        # the page's elements and their @uids
 chrome-devtools-axi screenshot <out>/<name>.png [--uid @<uid>] [--full-page]
-chrome-devtools-axi eval "<js>"                     # measure computed styles
+chrome-devtools-axi run < <out>/measure.js          # measure computed styles; the script gets `page`, and page.eval(fn) runs in the page
 ```
 
 Run `chrome-devtools-axi stop` when you are done.
@@ -62,7 +63,7 @@ Run `chrome-devtools-axi stop` when you are done.
    You may create records you need through the app's own UI or the repository's development console, but change no file.
    Where you cannot reach a state, say so in the coverage table rather than guessing at it, and compare that frame's code against the design instead.
 4. **Compare each pair side by side.**
-   Look at both images, then measure every element that looks different, in both pages, with `eval` and `getComputedStyle`: font family, size, weight, line height and letter spacing; colour and background; padding, margin and gap; width and height; border, radius and shadow; alignment.
+   Look at both images, then measure every element that looks different, in both pages, with a `run` script and `getComputedStyle`: font family, size, weight, line height and letter spacing; colour and background; padding, margin and gap; width and height; border, radius and shadow; alignment.
    A finding states both values - "title is 20px/600 in the design, 18px/500 built" - not "the title looks smaller".
    Check copy word for word, and check icons, their size and their colour.
 5. **Check the build at 390 wide** wherever the surface is responsive, even when the design only drew one width: nothing may overflow, clip, overlap or scroll sideways.
@@ -115,4 +116,4 @@ If everything matches, say so, with the coverage table to show what you checked.
 
 Change nothing: no file edits, no commits, no checkouts, no pushes, and never mark a pull request ready, merge it or close it.
 Post nothing unless the arguments include `--comment`.
-With `--comment`, post the report as one comment on the pull request (`gh pr comment <pr> --body-file <file>`, the file written in the output directory) and reply with the comment's url after the report.
+With `--comment`, post the report as one comment on the pull request straight from standard input, `gh pr comment <pr> --body-file - <<'EOF'`, in a command of its own - a report file written with Write is refused to a subagent - and reply with the comment's url after the report.
